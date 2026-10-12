@@ -1,0 +1,25 @@
+# local settings and secrets
+config.yaml
+.env
+.env.*
+*.key
+# weights / checkpoints / model caches
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.onnx
+hf_cache/
+# data, results, demos
+*.npy
+*.npz
+*.hdf5
+*.h5
+runs/
+outputs/
+out/
+logs/
+# python
+__pycache__/
+*.pyc

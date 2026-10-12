@@ -1,0 +1,18 @@
+#!/bin/bash
+# SLURM template for sam3_text_worker.py. Fill every <...> before use (cluster account values are not stored in git).
+# Rules of our cluster: check `squeue -u $USER` before submitting (no duplicate jobs); never print tokens or keys.
+#SBATCH --job-name=occfill_sam3
+#SBATCH --partition=<PARTITION>
+#SBATCH --qos=<QOS>
+#SBATCH --gres=gpu:<GPU_TYPE>:1
+#SBATCH -w <NODE>
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=24G
+#SBATCH --time=00:30:00
+#SBATCH --output=<LOG_DIR>/%x_%j.out
+set -o pipefail
+source <CONDA_ROOT>/etc/profile.d/conda.sh && conda activate <SAM3_ENV>
+export HF_HUB_OFFLINE=1
+# WORK holds the image and receives <prompt>.npz; copy WORK/sam3 back and pass it to occfill --masks-npz
+python -u <REPO>/seraph/sam3_text_worker.py <SAM3_MODEL_DIR> <WORK>/image.png <WORK>/sam3 <PROMPTS...>
+echo "exit $? end=$(date)"

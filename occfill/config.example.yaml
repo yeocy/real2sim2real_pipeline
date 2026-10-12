@@ -1,0 +1,57 @@
+# occfill configuration. Copy to config.yaml (git-ignored) and edit the paths for your machine.
+# "~" is expanded; a "*" in a path is resolved with glob (first match), e.g. Hugging Face snapshot folders.
+
+conda_prefix: ~/miniconda3            # a model env is called as <conda_prefix>/envs/<env>/bin/python
+
+envs:                                 # one conda env per model; the orchestrator itself only needs numpy, scipy, Pillow, PyYAML
+  lama: oa_lama                       # simple-lama-inpainting 0.1.2
+  synergy: oa_synergy                 # SynergyAmodal (DeoccAnything) repo requirements
+  omnidc: oa_omnidc                   # OMNI-DC v1.1 repo requirements
+  moge: oa_moge                       # MoGe @ a8c3734 (moge.model.v1)
+  team_step1: r2s2r_twin              # env of the team pipeline (groundingdino, sam2, openai, our_method on sys.path)
+  gsam: r2s2r                         # transformers GroundingDINO + sam2 (fallback detector)
+
+repos:
+  synergyamodal: ~/kist_demo/occlusion_articulation/repos/SynergyAmodal
+  omnidc: ~/kist_demo/occlusion_articulation/repos/OMNI-DC
+  team: ~/kist_demo/airlab_twin_wt2   # team pipeline checkout; Step 1 code is imported read-only from here
+
+mem_limit_gb:                         # optional RAM cap per worker (systemd-run --user scope); over it only the worker dies
+  synergy: 14                         # SynergyAmodal mmaps a 15.5 GB checkpoint and builds the model in fp32 on the CPU
+
+hf_home: ~/kist_demo/occlusion_articulation/hf_cache   # HF cache for OMNI-DC, GroundingDINO, SD2 mirror, MoGe
+
+weights:
+  lama: ~/.cache/torch/hub/checkpoints/big-lama.pt
+  synergy_sd2: ~/kist_demo/occlusion_articulation/hf_cache/hub/models--alwold--stable-diffusion-2-inpainting/snapshots/*/
+  synergy_ldm: ~/kist_demo/occlusion_articulation/hf_cache/hub/models--cloudyfall--DeoccAnything/snapshots/*/ldm_ckpt_dir/*.ckpt
+  synergy_vae: ~/kist_demo/occlusion_articulation/hf_cache/hub/models--cloudyfall--DeoccAnything/snapshots/*/vae_ckpt_dir/*.ckpt
+  omnidc: zuoym15/OMNI-DC             # HF model id (cached in hf_home)
+  moge: Ruicheng/moge-vitl            # HF model id
+  gdino: IDEA-Research/grounding-dino-base     # fallback detector only
+  sam2: ~/kist_demo/real2sim2real_pipeline/checkpoints/sam2_hiera_large.pt   # fallback detector only
+
+gpt:                                  # object list for the automatic detectors; key from $OPENAI_API_KEY only
+  version: "5.1"
+  ledger: null                        # optional JSON-lines cost log (path)
+  stop_usd: 1.0                       # refuse a call when the ledger total is above this
+
+# rules (defaults = the values the verification numbers were produced with)
+occlusion:
+  ring_px: 5                          # band outside the object mask
+  in_front_m: 0.01                    # ring pixel this much closer than the nearest object pixel = occluding
+  large_share: 0.10                   # information only: occluding share of the ring above this = "large_occlusion"
+  occluder_min_share: 0.01            # an occluder is listed (-> object occluded) when it covers this share of the ring
+  border_px: 2                        # mask within this distance of the image border = truncated
+fill:
+  lama_hole_dilate_px: 5              # objects: LaMa hole = dilate(amodal - visible)
+  depth_hole_dilate_px: 3             # objects: depth hole = dilate(occluder mask)
+  remove_grow_px: 6                   # remove: text mask grown only into non-object pixels
+  ring_outer_px: 40                   # plane / MoGe fit ring around the hole
+  ring_inner_px: 2
+  plane_inlier_m: 0.01
+  plane_samples: 500
+  # added after the induction auto-mask failure (README "한계"):
+  occluder_gap_px: 2                  # SynergyAmodal input = visible mask minus a 2 px band around KNOWN occluder masks
+  synergy_fallback_ratio: 0.5         # stage 2 adds < 0.5 x stage 1's pixels outside the visible mask -> use stage 1 (0 = off)
+  synergy_seed: 0

@@ -1,0 +1,2 @@
+Import-only stubs for OMNI-DC inference (model/pvt.py imports these but only uses them when PVT is given a str
+pretrained path; OMNI-DC passes a Path, so init_weights never calls them). They raise if actually used.

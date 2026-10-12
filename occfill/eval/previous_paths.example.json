@@ -1,0 +1,7 @@
+{
+  "inputs_kist_twin_full": "~/kist_demo/real2sim2real_pipeline/our_method_test/inputs_kist_twin_full",
+  "occlusion_data": "~/kist_demo/occlusion_articulation/data/occlusion",
+  "results": "~/kist_demo/occlusion_articulation/results",
+  "robot_removal": "~/kist_demo/occlusion_articulation/robot_removal",
+  "team_step1_output": "~/kist_demo/received/acdc_out_s5_tablefix/step_1_output"
+}
