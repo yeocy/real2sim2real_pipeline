@@ -1,0 +1,18 @@
+{
+  "base_demo0": {
+    "agentview": {
+      "mean_absolute_pixel_difference": 26.55
+    },
+    "wrist": {
+      "mean_absolute_pixel_difference": 42.36
+    }
+  },
+  "aug_demo60": {
+    "agentview": {
+      "mean_absolute_pixel_difference": 27.63
+    },
+    "wrist": {
+      "mean_absolute_pixel_difference": 40.25
+    }
+  }
+}

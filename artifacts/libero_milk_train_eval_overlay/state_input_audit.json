@@ -1,0 +1,112 @@
+{
+  "training_source": "/mnt/d01/kdg/AnyTask/datasets/milk_iter1_top1/dataset_milk_scene07_D50_iter1_aug26_D76.hdf5",
+  "evaluation_source_pattern": "experiments/libero_object_milk_scene07_iter1_pi05_eval/results/by_checkpoint/pi05_scene07_iter1_261026_142651/checkpoint-10000/original_scene_force1000_seed76_dualview_nativefov_live50/original_*/first_policy_observation.npz",
+  "training_episodes": 76,
+  "training_frames": 4038,
+  "evaluation_initial_states": 50,
+  "state_order": [
+    "eef_x",
+    "eef_y",
+    "eef_z",
+    "axis_angle_x",
+    "axis_angle_y",
+    "axis_angle_z",
+    "finger_1",
+    "finger_2"
+  ],
+  "train_first_state": [
+    0.45289742946624756,
+    -0.0083283931016922,
+    0.3528578579425812,
+    3.1408974380076438,
+    0.0017783665026171527,
+    -0.09145295090668466,
+    0.0399971567094326,
+    0.03999999910593033
+  ],
+  "eval_first_state": [
+    0.4515394866466522,
+    0.00011497153900563717,
+    0.2613954246044159,
+    -3.140272855758667,
+    -0.000861874024849385,
+    0.0891779437661171,
+    0.039235182106494904,
+    -0.03923552483320236
+  ],
+  "train_first_position_mean": [
+    0.45289742946624756,
+    -0.0083283931016922,
+    0.3528578579425812
+  ],
+  "eval_first_position_mean": [
+    0.45144274830818176,
+    4.68099387944676e-05,
+    0.2612830698490143
+  ],
+  "initial_position_z_difference_m": 0.09157481789588928,
+  "train_all_frames_min": [
+    0.4273113012313843,
+    -0.33148515224456787,
+    0.22438515722751617,
+    -2.2208424428467404,
+    -2.2767342057101736,
+    -0.21021688058973834,
+    0.017748968675732613,
+    0.01711234636604786
+  ],
+  "train_all_frames_max": [
+    0.7725834250450134,
+    0.317172110080719,
+    0.4206966757774353,
+    3.2243235735266365,
+    3.1415013729275305,
+    0.19188299128135272,
+    0.03999999910593033,
+    0.03999999910593033
+  ],
+  "eval_initial_min": [
+    0.4495340585708618,
+    -0.0014886839780956507,
+    0.2600279748439789,
+    -3.140352964401245,
+    -0.0008621560409665108,
+    0.08914312720298767,
+    0.03923511132597923,
+    -0.03923562169075012
+  ],
+  "eval_initial_max": [
+    0.4529329538345337,
+    0.0038819985929876566,
+    0.26285338401794434,
+    -3.1402692794799805,
+    -0.0006850551581010222,
+    0.08930538594722748,
+    0.03923569992184639,
+    -0.03923502936959267
+  ],
+  "train_second_finger_negative_fraction": 0.0,
+  "eval_second_finger_negative_fraction": 1.0,
+  "train_rot_x_positive_fraction": 0.9707776126795443,
+  "eval_rot_x_positive_fraction": 0.0,
+  "first_axis_angle_numeric_distance_rad": 6.283767560172216,
+  "first_physical_rotation_distance_deg": 0.09488028008684413,
+  "train_camera": {
+    "agentview_fov_y_deg": 45,
+    "wrist_fov_y_deg": 75,
+    "resolution": [
+      256,
+      256
+    ],
+    "rgb": true
+  },
+  "eval_camera": {
+    "agentview_fov_y_deg": 45,
+    "wrist_fov_y_deg": 75,
+    "resolution": [
+      256,
+      256
+    ],
+    "rgb": true
+  }
+}
