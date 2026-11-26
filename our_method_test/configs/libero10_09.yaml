@@ -1,6 +1,6 @@
 # LIBERO-10 task 09 twin scene 생성
 #   put the yellow and white mug in the microwave and close it
-#   입력: inputs_libero_10/09_KITCHEN_SCENE6_put_the_yellow_and_white_mug_in_the_microwave_and_close_it  (extract_libero10_inputs.py, 로봇 제거 + 씬 전체 framing)
+#   입력: inputs_libero_twin_scene/09_KITCHEN_SCENE6_put_the_yellow_and_white_mug_in_the_microwave_and_close_it  (extract_libero10_inputs.py, 로봇 제거 + 씬 전체 framing)
 #
 # s5_tablefix.yaml(KIST) 기준에서 바꾼 것:
 #   - paths / goal_task / save_dir : 이 태스크 입력
@@ -20,9 +20,9 @@ seed: 42
 
 paths:
   save_dir: "libero_10/09_KITCHEN_SCENE6_put_the_yellow_and_white_mug_in_the_microwave_and_close_it"
-  test_rgb_img_path: "inputs_libero_10/09_KITCHEN_SCENE6_put_the_yellow_and_white_mug_in_the_microwave_and_close_it/camera_rgb.png"
-  test_depth_img_path: "inputs_libero_10/09_KITCHEN_SCENE6_put_the_yellow_and_white_mug_in_the_microwave_and_close_it/camera_depth.npy"
-  camera_intrinsics_matrix_path: "inputs_libero_10/09_KITCHEN_SCENE6_put_the_yellow_and_white_mug_in_the_microwave_and_close_it/camera_info.json"
+  test_rgb_img_path: "inputs_libero_twin_scene/09_KITCHEN_SCENE6_put_the_yellow_and_white_mug_in_the_microwave_and_close_it/camera_rgb.png"
+  test_depth_img_path: "inputs_libero_twin_scene/09_KITCHEN_SCENE6_put_the_yellow_and_white_mug_in_the_microwave_and_close_it/camera_depth.npy"
+  camera_intrinsics_matrix_path: "inputs_libero_twin_scene/09_KITCHEN_SCENE6_put_the_yellow_and_white_mug_in_the_microwave_and_close_it/camera_info.json"
 
 gpt:
   version: "5.1"
@@ -117,6 +117,12 @@ pipeline:
         xy_tol_m: 0.02
         yaw_tol_deg: 5.0
         revert_xy_yaw: true
+      # 안착 뒤 시뮬레이터 렌더를 입력 이미지에 겹쳐(Step 1 마스크 vs 렌더 instance 마스크 IoU) 물체 xy/yaw 를
+      # 다듬고 다시 안착한다 (our_method/utils/overlay_refine.py). 결과: step_3_output/scene_0/overlay_refine/
+      overlay_refine:
+        enabled: true
+        max_shift_m: 0.05
+        max_yaw_deg: 20.0
 
   VisualizeScene:
     call:

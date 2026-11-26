@@ -169,6 +169,7 @@ def gaia_step_1(args, config_path):
         input_path=args.test_img_path,
         input_depth_path=args.test_depth_img_path,
         camera_intrinsics_matrix=args.camera_intrinsics_matrix,
+        camera_info=args.camera_info,
         save_dir=args.save_dir,
         run_step_1=True,
         run_step_2=False,
@@ -184,6 +185,8 @@ def gaia_step_1(args, config_path):
 
 def gaia_step_sam3d(args, config):
     """Step 1.5: 넣을 물체를 GPT 로 고르고(SceneObjectFilter), 그 물체를 SAM3D 로 만들어 풀을 짓는다.
+    가려진 물체는 occfill 로 숨은 부분을 채워 SAM3D 에 넣는다 (call.occfill, 기본 켜짐).
+    call.gpt_image.enabled 면 물체마다 GPT 이미지 3~5개를 SAM3D 에 넣어 모든 에셋을 만든다 (기본 꺼짐).
 
     사람이 물체/프롬프트/인스턴스 대응을 적지 않는다. 결과 풀은 sam3d_pool_root(config, save_dir).
     """
@@ -191,22 +194,46 @@ def gaia_step_sam3d(args, config):
     from our_method.pipeline.scene_object_filter import SceneObjectFilter
     from our_method.pipeline.sam3d_asset_generation import (
         SAM3DAssetGenerator, generator_call, sam3d_pool_root)
+    from our_method.pipeline.occlusion_fill import occfill_call
+    from our_method.pipeline.gpt_image_inputs import gpt_image_call
     from our_method.utils.asset_pool import use_pool_usd
 
     call = generator_call(config)
     step_1_output_path = f"{args.save_dir}/step_1_output/step_1_output_info.json"
+    if call.get("existing_pool"):
+        # 미리 만든 풀(<save_dir>/sam3d_pool 또는 call.pool_root)을 그대로 쓴다: 필터 판단, SAM3D 생성을 하지 않는다.
+        # 풀에 있는 검출만 남기고 나머지는 Step 2/3 에서 뺀다 (조각 그룹 멤버는 drop_groups.json 으로 Step 3 이 처리)
+        pool = sam3d_pool_root(config, args.save_dir)
+        rows = json.load(open(os.path.join(pool, "sam3d_assets.json")))
+        in_pool = {r["detection"] for r in rows}
+        dg = os.path.join(pool, "drop_groups.json")
+        members = {m for g in (json.load(open(dg)) if os.path.exists(dg) else []) for m in g["members"]}
+        det = json.load(open(json.load(open(step_1_output_path))["detected_categories"]))
+        discard = [n for n in det["names"] if n not in in_pool and n not in members]
+        out = os.path.join(args.save_dir, "step_1_5_output")
+        os.makedirs(out, exist_ok=True)
+        json.dump({"existing_pool": pool, "names": det["names"], "keep": sorted(in_pool), "discard": discard},
+                  open(os.path.join(out, "object_filter.json"), "w"), indent=2)
+        log.info(f"[SAM3D] 미리 만든 풀을 쓴다: {pool} ({len(in_pool)}개 물체), 뺄 검출 {discard}")
+        use_pool_usd(pool)
+        return
     gpt = GPT(api_key=args.gpt_api_key, version=args.gpt_version, token_print=args.token_print,
               log_dir_tail="_SceneObjectFilter")
+    filter_call = config["pipeline"].get("SceneObjectFilter", {}).get("call", {})
     discard = SceneObjectFilter(gpt)(step_1_output_path=step_1_output_path, goal_task=args.goal_task,
-                                     save_dir=args.save_dir, use_cache=call.get("use_cache", True))
+                                     save_dir=args.save_dir, use_cache=call.get("use_cache", True),
+                                     include_other_surfaces=filter_call.get("include_other_surfaces", False))
     det = json.load(open(json.load(open(step_1_output_path))["detected_categories"]))
-    keep = [n for n in det["names"] if n not in discard]
+    # config 의 수동 제외 목록(RealSceneGenerator.call.discard_objs)도 SAM3D 로 만들지 않는다
+    manual = [n for n in (config["pipeline"]["RealSceneGenerator"]["call"].get("discard_objs") or "").split(",") if n]
+    keep = [n for n in det["names"] if n not in discard and n not in manual]
     pool = SAM3DAssetGenerator()(
         step_1_output_path=step_1_output_path, keep_names=keep, save_dir=args.save_dir,
         inputs_dir=os.path.dirname(args.test_depth_img_path), pool_root=sam3d_pool_root(config, args.save_dir),
         image=os.path.join(TEST_DIR, call["image"]) if call.get("image") else None,
         gpus=call.get("gpus"), elevation=call.get("elevation", 40.0), title=args.goal_task,
-        use_cache=call.get("use_cache", True))
+        use_cache=call.get("use_cache", True), occfill=occfill_call(call), gpt_image=gpt_image_call(call),
+        api_key=args.gpt_api_key)
     use_pool_usd(pool)
 
 
@@ -372,6 +399,8 @@ def main(config, config_path):
     input_dir = os.path.dirname(args.test_img_path)
     os.makedirs(args.save_dir, exist_ok=True)
     shutil.copytree(input_dir, os.path.join(args.save_dir, "inputs"), dirs_exist_ok=True)
+    from write_libero_info import write_libero_info
+    write_libero_info(input_dir, args.save_dir)
     log.info(f"입력 복사: {input_dir} -> {os.path.join(args.save_dir, 'inputs')}")
 
     # Run steps based on config

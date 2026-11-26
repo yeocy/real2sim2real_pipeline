@@ -56,6 +56,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--language", default=None,
                     help="language instruction. 안 주면 camera_info.json 의 task_description 을 쓴다")
+    ap.add_argument("--layers_views", default=None,
+                    help="background_gs.py 의 views.json. 주면 그 시점들의 전경 레이어(RGB/depth/alpha)를 <out>/layers 에 저장")
     args = ap.parse_args()
 
     scene_info = json.load(open(args.scene_info))
@@ -101,8 +103,17 @@ def main():
     f = cam.focal_length
     cam.horizontal_aperture = 2 * f * math.tan(math.radians(fovy) / 2) * W / H
     cam.set_position_orientation(th.tensor(cam_pos, dtype=th.float), th.tensor(cam_quat, dtype=th.float))
-    for _ in range(30):
+    # 텍스처(2048 구운 텍스처)는 비동기로 올라온다. 고정 스텝만 돌리면 텍스처가 덜 올라온 채(검게) 찍힌다
+    # (LIBERO-10 08). 연속 두 프레임의 차이가 작아질 때까지 렌더한다 (최소 30, 최대 600 스텝).
+    prev = None
+    for k in range(600):
         og.sim.render()
+        if k >= 30 and k % 10 == 0:
+            cur = cam.get_obs()[0]["rgb"][:, :, :3].cpu().numpy().astype(np.float32)
+            if prev is not None and np.abs(cur - prev).mean() < 0.2:
+                break
+            prev = cur
+    print(f"[robot] render {k + 1} steps")
     rgb = cam.get_obs()[0]["rgb"][:, :, :3].cpu().numpy()
     rgb = rgb if rgb.dtype == np.uint8 else (rgb * 255).astype(np.uint8)
 
@@ -139,8 +150,45 @@ def main():
         for im, t in [(ref, "LIBERO (original)"), (twin, "twin + robot (extrinsic)"), (blend, "overlay 50/50")]:
             cv2.putText(im, t, (16, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 2, cv2.LINE_AA)
         cv2.imwrite(os.path.join(args.out, "compare.png"), np.hstack([ref, twin, blend]))
+    if args.layers_views:
+        save_fg_layers(cam, scene_info, args.layers_views, os.path.join(args.out, "layers"), cam_pos, cam_quat)
     print(f"[robot] saved -> {args.out}")
     og.shutdown()
+
+
+def save_fg_layers(cam, scene_info, views_json, out, cam_pos, cam_quat):
+    """RoboSnap 전경(physics) 레이어: background_gs.py 의 views.json 시점마다 RGB, depth(카메라 평면까지 거리),
+    alpha(물체 + 로봇 픽셀, 바닥/하늘 제외) 를 저장한다. 합성은 composite_layers.py.
+    시점 pose: T_scene_view_gl = T_scene_in_gl @ Fl @ T_in_view_cv @ Fl  (Fl = diag(1,-1,-1,1), opengl <-> opencv)."""
+    for m in ("depth_linear", "seg_semantic", "seg_instance"):
+        if m not in cam.modalities:
+            cam.add_modality(m)
+    fg_names = set(scene_info["objects"]) | {"robot0"}
+    Fl = np.diag([1.0, -1.0, -1.0, 1.0])
+    T_in = mat({"position": cam_pos, "orientation": cam_quat})
+    os.makedirs(out, exist_ok=True)
+    for v in json.load(open(views_json))["views"]:
+        T = T_in @ Fl @ np.array(v["T_in_view"]) @ Fl
+        cam.set_position_orientation(th.tensor(T[:3, 3], dtype=th.float),
+                                     th.tensor(Rotation.from_matrix(T[:3, :3]).as_quat(), dtype=th.float))
+        for _ in range(30):
+            og_render()
+        obs, info = cam.get_obs()
+        np_ = lambda x: x.detach().cpu().numpy() if isinstance(x, th.Tensor) else np.asarray(x)
+        rgb = np_(obs["rgb"])[:, :, :3]
+        rgb = rgb if rgb.dtype == np.uint8 else (rgb * 255).astype(np.uint8)
+        seg = np_(obs["seg_instance"]).astype(np.int64)
+        names = {int(k): str(n) for k, n in info["seg_instance"].items()}
+        ids = [k for k, n in names.items() if n in fg_names or n.startswith("robot0")]
+        alpha = np.isin(seg, ids)
+        np.savez_compressed(os.path.join(out, f"{v['name']}.npz"), rgb=rgb, depth=np_(obs["depth_linear"]),
+                            alpha=alpha, T_scene_cam_gl=T)
+        print(f"[layers] {v['name']}: fg {alpha.mean() * 100:.1f}%  labels={sorted(set(names.values()))}")
+
+
+def og_render():
+    import omnigibson as og
+    og.sim.render()
 
 
 if __name__ == "__main__":

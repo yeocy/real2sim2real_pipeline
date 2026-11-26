@@ -40,22 +40,27 @@ yaw 규약: 인덱스 i -> z_angle = i*2pi/100 - pi (dataset_utils.extract_info_
 
 spec (yaml):
   pool: asset_pools_local/libero10_04          # 만들 풀 (TEST_DIR 기준 상대경로 가능)
-  inputs: inputs_libero_10/04_...              # camera_depth.npy, camera_info.json
+  inputs: inputs_libero_twin_scene/04_...              # camera_depth.npy, camera_info.json
   sam3d_dir: sam3d_libero/04                   # mesh_<stem>_<prompt>_<i>.glb, sam3/<stem>/<prompt>.npy
   image_stem: libero04                         # SAM3D 입력 이미지 = <sam3d_dir>/<image_stem>.png
   sam3d:                                       # [sam3d] 단계 설정
     image: /path/to/source.png                 #   <sam3d_dir>/<image_stem>.png 로 복사해서 쓴다
     prompts: "mug,plate"                       #   SAM3 텍스트 프롬프트 (쉼표 구분)
-    gpus: "6,7"                                #   원격 서버의 빈 GPU (mesh 디코더 때문에 2개)
+    gpus: auto                                 #   원격 서버 GPU. auto(기본) = 호출 직전에 아무도 안 쓰는 GPU 1개만
+                                               #   쓴다 (없으면 기다림). "0" / "0,7" 처럼 고정할 수도 있다
     from_masks: false                          #   true: SAM3 를 건너뛰고 <sam3d_dir>/sam3/<stem>/<prompt>.npy
                                                #   마스크로 SAM3D 만 돌린다 (파이프라인 Step 1.5 가 Step 1
                                                #   마스크를 넣어 쓴다, sam3d_asset_generation.py)
+    object_inputs: null                        #   (from_masks) <dir>/<prompt>/<stem>.png, <prompt>.npy 가 있으면 그
+                                               #   물체만 이 이미지/마스크로 SAM3D (occfill 로 채운 입력).
+                                               #   mesh/align/overview 는 sam3/ 의 보이는 마스크를 그대로 쓴다
   title: "put the white mug on ..."            # overview.png 제목 줄 (선택)
   elevation: 40
   link_categories: [coffee_table, ...]
   assets:
     - {instance: mug_1, category: mug, model: lwhitemug}
     - {instance: plate_0, category: plate, model: lplate, size_from: diameter, mass: 0.4}
+    - {instance: bowl_0, category: bowl, model: bowlx, collision: coacd}   # 안이 빈 물체: CoACD 볼록 분해 충돌체
 
 실행 (acdc env, PYTHONPATH 에 airlab_twin):
   python sam3d_asset_builder.py --spec sam3d_libero/04/spec.yaml         # SAM3D 생성부터 끝까지
@@ -71,6 +76,10 @@ import os
 import sys
 
 os.environ.setdefault("OMNIGIBSON_HEADLESS", "1")
+if os.getenv('PRISM_GPU_LOCK_DIR'):
+    os.environ['OMP_NUM_THREADS'] = '1'
+    os.environ['OPENBLAS_NUM_THREADS'] = '1'
+    os.environ['MKL_NUM_THREADS'] = '1'
 
 # og.launch() 뒤에 PIL 을 처음 import 하면 Isaac 번들 PIL 과 섞여 죽는다. 먼저 import 한다.
 import cv2
@@ -86,6 +95,7 @@ SAM3D_FROM_MASK = "/home/yeocy/robotics/Kist/Kist/SAM3D/sam3d_from_mask.sh"
 sys.path.insert(0, os.path.dirname(TEST_DIR))
 # our_method 가 torchvision -> PIL 을 끌어오므로 이것도 og.launch() 전에 import 한다.
 from our_method.utils.asset_pool import use_pool_usd  # noqa: E402
+from our_method.utils.sam3d_pose_alignment import drop_outliers  # noqa: E402
 # USD 작성 함수(build_usd)는 KIST 변환 스크립트의 것을 그대로 쓴다 (읽기만 한다).
 KIST_OG_EXPORT = "/home/yeocy/robotics/Kist/Kist/og_export"
 
@@ -102,12 +112,65 @@ def _abs(p):
     return p if os.path.isabs(p) else os.path.join(TEST_DIR, p)
 
 
+def coacd_parts(V, F, threshold=0.05, max_parts=32):
+    """오목한 메시 -> 볼록 조각 [(verts, faces)] (CoACD). 실패하면 볼록 껍질 하나."""
+    import trimesh
+    try:
+        import coacd
+        coacd.set_log_level("error")
+        m = trimesh.Trimesh(V, F, process=True)
+        parts = coacd.run_coacd(coacd.Mesh(m.vertices, m.faces), threshold=threshold, max_convex_hull=max_parts)
+        out = [(np.asarray(v, dtype=np.float64), np.asarray(f, dtype=np.int64)) for v, f in parts if len(f) >= 4]
+        if out:
+            return out
+    except Exception as e:  # noqa: BLE001
+        print(f"[usd] CoACD 실패 -> 볼록 껍질 ({e})")
+    h = trimesh.Trimesh(V, F).convex_hull
+    return [(h.vertices, h.faces)]
+
+
+def real_size_scale(V, rs):
+    """자로 잰 실측 크기(cm) -> 메시 축별 배율 (x, y, z). V 는 z-up, xy 중심 로컬 메시.
+    length = 위에서 본 긴 축, width = 짧은 축, height = z, diameter = 가로/세로 두 축 모두.
+    값이 없는 축은 주어진 축들의 배율 기하평균을 따른다 (SAM3D 형태 비율 유지)."""
+    e = np.ptp(V, axis=0)
+    long_ax, short_ax = (0, 1) if e[0] >= e[1] else (1, 0)
+    k = [None, None, None]
+    v = {kk: (float(x) / 100.0 if x is not None else None) for kk, x in (rs or {}).items()}
+    if v.get("diameter") and v.get("length"):
+        # 손잡이 달린 냄비처럼 전체 폭(length)과 몸통 지름을 같이 주면: 긴 축 = length, 짧은 축 = 몸통 지름
+        k[short_ax] = v["diameter"] / e[short_ax]
+    elif v.get("diameter"):
+        k[0] = k[1] = v["diameter"] / max(e[0], e[1])
+    if v.get("length"):
+        k[long_ax] = v["length"] / e[long_ax]
+    if v.get("width"):
+        k[short_ax] = v["width"] / e[short_ax]
+    if v.get("height"):
+        k[2] = v["height"] / e[2]
+    given = [x for x in k if x is not None]
+    if not given:
+        raise ValueError(f"real_size 에 값이 없다: {rs}")
+    g = float(np.exp(np.mean(np.log(given))))
+    return np.array([x if x is not None else g for x in k])
+
+
+def load_depth(spec):
+    """크기 측정/정렬용 depth (m, H x W). spec 의 depth_file(기본 camera_depth.npy). 실측 depth 의 구멍을 채운
+    camera_depth_filled.npy (our_method/utils/depth_fill.py, OMNI-DC) 를 주면 그것을 쓴다."""
+    d = np.load(os.path.join(spec["inputs"], spec.get("depth_file") or "camera_depth.npy"))
+    return d[..., 0] if d.ndim == 3 else d
+
+
 # ----------------------------------------------------------------------- 실치수
 def backproject(depth, info, mask):
     """마스크 픽셀 -> 월드 점. camera_info 는 opengl(-z 전방, +y 위), xyzw."""
     K = np.array(info["intrinsics"]["matrix"])
     Rm = Rotation.from_quat(info["camera"]["orientation"]).as_matrix()
     p = np.array(info["camera"]["position"])
+    # 깊이 0/NaN(실측 센서의 구멍: 검은·반사·투명 표면)은 모르는 값이다. 그대로 쓰면 카메라 위치로 역투영돼
+    # 크기가 터무니없이 커진다 (KIST L515: 집게 1.1 m, 냄비 높이 0)
+    mask = np.asarray(mask, dtype=bool) & np.isfinite(depth) & (depth > 1e-3)
     v, u = np.nonzero(mask)
     z = depth[v, u]
     pc = np.stack([(u - K[0, 2]) * z / K[0, 0], -(v - K[1, 2]) * z / K[1, 1], -z], axis=1)
@@ -122,14 +185,15 @@ def xy_diameter(pts):
     return float(d.max())
 
 
-def measure(depth, info, mask):
+def measure(depth, info, mask, support_z_override=None):
     """마스크 물체의 (height, diameter) [m]."""
     mask = cv2.resize(mask.astype(np.uint8), depth.shape[::-1], interpolation=cv2.INTER_NEAREST)
     k = np.ones((3, 3), np.uint8)
     inner = cv2.erode(mask, k, iterations=2).astype(bool)        # 경계의 배경 깊이 섞임 제거
     ring = (cv2.dilate(mask, k, iterations=8) - cv2.dilate(mask, k, iterations=3)).astype(bool)
-    pts = backproject(depth, info, inner)
-    support_z = float(np.median(backproject(depth, info, ring)[:, 2]))
+    pts = drop_outliers(backproject(depth, info, inner))       # 마스크에 섞인 배경 깊이 픽셀 제거
+    support_z = (float(support_z_override) if support_z_override is not None
+                 else float(np.median(backproject(depth, info, ring)[:, 2])))
     return float(np.percentile(pts[:, 2], 99.5) - support_z), xy_diameter(pts), support_z
 
 
@@ -226,6 +290,152 @@ def pose_mat(R, t):
 
 
 # ----------------------------------------------------------------------- sam3d
+def _remote_conf():
+    """원격 SAM3D 서버 접속 정보. 환경변수(SAM3_USER/IP/PORT/PASS)가 없으면 KIST 스크립트의 기본값을 읽는다
+    (비밀번호를 이 저장소에 적지 않기 위해서)."""
+    import re
+    txt = open(SAM3D_FROM_MASK).read()
+
+    def default(var):
+        m = re.search(r'\$\{' + var + r':-([^}]*)\}', txt)
+        return m.group(1) if m else ""
+    return {k: os.environ.get(k) or default(k) for k in ("SAM3_USER", "SAM3_IP", "SAM3_PORT", "SAM3_PASS")}
+
+
+def pick_remote_gpus(n=1, max_used_mb=1000, wait_s=15, tries=240, min_free_mb=16384):
+    """Prefer idle GPUs, then shared cards with at least 16GB available memory.
+
+    Prefer <max_used_mb usage. Render workers sometimes create small CUDA contexts
+    on every visible card. An otherwise idle card may also be used when total usage
+    is <2GB, every compute-process allocation is <512MB, and >=16GB remains free.
+    SAM3D peaks around 12GB. The available-memory fallback also considers cards
+    with resident allocations, while retaining at least 4GB of headroom.
+    """
+    import subprocess
+    import time
+    c = _remote_conf()
+    env = dict(os.environ, SSHPASS=c["SAM3_PASS"])
+    cmd = ["sshpass", "-e", "ssh", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15",
+           "-p", c["SAM3_PORT"], f"{c['SAM3_USER']}@{c['SAM3_IP']}",
+           "nvidia-smi --query-gpu=index,uuid,memory.total,memory.used,utilization.gpu --format=csv,noheader,nounits"]
+    for i in range(tries):
+        out = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60).stdout
+        cards = []
+        for line in out.strip().splitlines():
+            if not line.strip():
+                continue
+            idx, uuid, total, used_mb, util = [v.strip() for v in line.split(',')]
+            cards.append(dict(index=int(idx), uuid=uuid, total=int(total), used=int(used_mb), util=int(util)))
+        used = sorted((g['used'], g['index']) for g in cards)
+        # A reserved GPU can still report little usage while weights are loading.
+        # Exclude it before ranking, so waiting workers can use other free VRAM.
+        if os.getenv('PRISM_GPU_LOCK_DIR'):
+            import fcntl
+            reservation_dir = os.path.join(os.environ['PRISM_GPU_LOCK_DIR'], 'remote')
+            os.makedirs(reservation_dir, exist_ok=True)
+            available_cards = []
+            for card in cards:
+                with open(os.path.join(reservation_dir, f"gpu_{card['index']}.lock"), 'a') as handle:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+                    available_cards.append(card)
+            cards = available_cards
+        empty = [g['index'] for g in sorted(cards, key=lambda g: (g['used'], g['index']))
+                 if g['used'] < max_used_mb and g['util'] <= 2 and g['total'] - g['used'] >= min_free_mb]
+        if len(empty) < n:
+            app_cmd = cmd[:-1] + ["nvidia-smi --query-compute-apps=gpu_uuid,used_memory --format=csv,noheader,nounits"]
+            apps = subprocess.run(app_cmd, env=env, capture_output=True, text=True, timeout=60)
+            if apps.returncode == 0:
+                largest = {}
+                try:
+                    for line in apps.stdout.strip().splitlines():
+                        if not line.strip():
+                            continue
+                        uuid, memory = [v.strip() for v in line.split(',')]
+                        largest[uuid] = max(largest.get(uuid, 0), int(memory))
+                    context_only = [g['index'] for g in sorted(cards, key=lambda g: (g['used'], g['index']))
+                                    if g['index'] not in empty and g['used'] < 2000 and g['util'] == 0
+                                    and g['total'] - g['used'] >= min_free_mb and largest.get(g['uuid'], 0) < 512]
+                    empty += context_only
+                    if context_only:
+                        print(f"[sam3d] idle cards with only small CUDA contexts: {context_only}")
+                except ValueError:
+                    pass  # Unknown/N/A allocations cannot qualify for the fallback.
+        # Prefer unused cards, then use available VRAM on shared cards. SAM3D
+        # peaks around 12GB; retain at least 4GB headroom when co-locating.
+        # This avoids waiting for every resident process to release its context.
+        if len(empty) < n:
+            available = [g['index'] for g in sorted(cards, key=lambda g: (-(g['total'] - g['used']), g['util'], g['index']))
+                         if g['index'] not in empty and g['total'] - g['used'] >= min_free_mb]
+            empty += available
+            if available:
+                print(f"[sam3d] available-memory GPUs (>={min_free_mb}MB free): {available}")
+        if len(empty) >= n:
+            print(f"[sam3d] 빈 원격 GPU {empty} 중 {empty[:n]} 사용 (사용 중 MB: {dict((g, u) for u, g in used)})")
+            return ",".join(map(str, empty[:n]))
+        print(f"[sam3d] 빈 원격 GPU 없음 {dict((g, u) for u, g in used)} -> {wait_s}s 후 다시 ({i + 1}/{tries})")
+        time.sleep(wait_s)
+    raise RuntimeError("[sam3d] 원격 SAM3D 서버에 빈 GPU 가 없다")
+
+
+def _run_sam3d(cmd, cfg, retries=3):
+    """SAM3D 원격 호출. gpus 가 auto 면 매 시도 직전에 빈 GPU 를 고르고, 실패(OOM 등)하면 다시 고른다."""
+    import subprocess
+    import time
+    for attempt in range(retries):
+        env = dict(os.environ)
+        # Remote wrappers clear their inputs and outputs before each call. Parallel
+        # jobs (and retries after interrupted SSH calls) must never share that root.
+        import hashlib, uuid
+        request = hashlib.sha256(json.dumps(cmd).encode()).hexdigest()[:16]
+        remote_base = env.get('SAM3_WORK_DIR', '/mnt/d01/kdg/chan_sam3d').rstrip('/')
+        env['SAM3_WORK_DIR'] = f'{remote_base}/prism_jobs/{request}_{uuid.uuid4().hex[:12]}'
+        print(f"[sam3d] isolated remote workspace: {env['SAM3_WORK_DIR']}")
+        gpus = cfg.get("gpus")
+        remote_reservation = None
+        if gpus in (None, "", "auto"):
+            while True:
+                gpus = pick_remote_gpus()
+                if not os.getenv('PRISM_GPU_LOCK_DIR'):
+                    break
+                import fcntl
+                reservation_dir = os.path.join(os.environ['PRISM_GPU_LOCK_DIR'], 'remote')
+                os.makedirs(reservation_dir, exist_ok=True)
+                handle = open(os.path.join(reservation_dir, f'gpu_{gpus}.lock'), 'a')
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    handle.close()
+                    time.sleep(2)
+                    continue
+                remote_reservation = handle
+                break
+        env["SAM3_GPUS"] = str(gpus)
+        # GPU 하나면 mesh 디코더도 같은 카드에 올린다 (드라이버 기본은 cuda:1)
+        run = cmd + (["--mesh-device", "cuda:0"] if len(str(gpus).split(",")) == 1 else [])
+        print(f"[sam3d] {' '.join(run)}  (SAM3_GPUS={gpus})")
+        try:
+            code = subprocess.run(run, env=env).returncode
+        finally:
+            if remote_reservation is not None:
+                remote_reservation.close()
+        if code == 0:
+            if cmd[0] == SAM3D_FROM_MASK:
+                record = {'workspace': env['SAM3_WORK_DIR'], 'success': True}
+                for name, path in [('image',cmd[1]), ('mask',cmd[2])]:
+                    with open(path,'rb') as source:
+                        record[name+'_sha256'] = hashlib.sha256(source.read()).hexdigest()
+                with open(os.path.join(cmd[3], f'remote_request_{cmd[4]}.json'), 'w') as f:
+                    json.dump(record, f, indent=2)
+            return
+        print(f"[sam3d] 실패 ({attempt + 1}/{retries}) -> 60s 후 GPU 를 다시 골라 재시도")
+        time.sleep(60)
+    raise RuntimeError(f"[sam3d] SAM3D 실패: {cmd}")
+
+
 def stage_sam3d(spec, assets, force=False, list_only=False):
     """원격 SAM3D 로 GLB 를 만든다. 필요한 GLB 가 다 있으면 건너뛴다."""
     import shutil
@@ -242,19 +452,29 @@ def stage_sam3d(spec, assets, force=False, list_only=False):
     if not list_only and not force and all(os.path.exists(g) for g in glbs):
         print(f"[sam3d] GLB {len(glbs)}개가 이미 있다 -> 건너뜀 (--force-sam3d 로 다시 생성)")
         return
-    env = dict(os.environ)
-    if cfg.get("gpus"):
-        env["SAM3_GPUS"] = str(cfg["gpus"])
     if cfg.get("from_masks"):
         # 이미 있는 마스크(Step 1)로 물체마다 SAM3D 만 돌린다. 출력: mesh_<stem>_<prompt>_0.glb
+        # mesh_from: 같은 물체(같은 그릇의 조각들)는 대표 하나만 SAM3D 로 만들고 나머지는 그 GLB 를 복사해 쓴다.
+        # 크기/위치는 mesh, align 단계가 조각마다 자기 마스크로 맞춘다
+        shared = {a["instance"]: a["mesh_from"] for a in assets if a.get("mesh_from")}
         for a, g in zip(assets, glbs):
-            if os.path.exists(g) and not force:
+            if (os.path.exists(g) and not force) or a["instance"] in shared:
                 continue
             prompt = a["instance"].rsplit("_", 1)[0]
-            mask = os.path.join(spec["sam3d_dir"], "sam3", stem, f"{prompt}.npy")
-            cmd = [SAM3D_FROM_MASK, img, mask, spec["sam3d_dir"], prompt]
-            print(f"[sam3d] {' '.join(cmd)}  (SAM3_GPUS={env.get('SAM3_GPUS', '-')})")
-            subprocess.run(cmd, env=env, check=True)
+            src, mask = img, os.path.join(spec["sam3d_dir"], "sam3", stem, f"{prompt}.npy")
+            # 물체별 입력(occfill 로 가려진 부분을 채운 이미지 + 완성 윤곽)이 있으면 그것으로 SAM3D 를 돌린다.
+            # 이미지 파일명이 <stem>.png 라 GLB 이름(mesh_<stem>_<prompt>_0.glb)은 같다
+            obj_in = os.path.join(_abs(cfg["object_inputs"]), prompt) if cfg.get("object_inputs") else None
+            if obj_in and os.path.exists(os.path.join(obj_in, f"{stem}.png")):
+                src, mask = os.path.join(obj_in, f"{stem}.png"), os.path.join(obj_in, f"{prompt}.npy")
+                print(f"[sam3d] {prompt}: occfill 로 채운 이미지 + 완성 윤곽 사용")
+            _run_sam3d([SAM3D_FROM_MASK, src, mask, spec["sam3d_dir"], prompt], cfg)
+        for inst, rep in shared.items():
+            src_g = os.path.join(spec["sam3d_dir"], f"mesh_{stem}_{rep}.glb")
+            dst_g = os.path.join(spec["sam3d_dir"], f"mesh_{stem}_{inst}.glb")
+            if os.path.exists(src_g) and (force or not os.path.exists(dst_g)):
+                shutil.copy(src_g, dst_g)
+                print(f"[sam3d] {inst}: 대표 {rep} 의 메시를 같이 쓴다")
         missing = [g for g in glbs if not os.path.exists(g)]
         if missing:
             sys.exit(f"[sam3d] 생성되지 않은 GLB: {missing}")
@@ -267,8 +487,7 @@ def stage_sam3d(spec, assets, force=False, list_only=False):
         # instance 이름 <prompt>_<i> -> 드라이버 지정자 <prompt>#<i>
         miss = ["#".join(a["instance"].rsplit("_", 1)) for a, g in zip(assets, glbs) if not os.path.exists(g)]
         cmd += ["--only", ",".join(miss)]
-    print(f"[sam3d] {' '.join(cmd)}  (SAM3_GPUS={env.get('SAM3_GPUS', '-')})")
-    subprocess.run(cmd, env=env, check=True)
+    _run_sam3d(cmd, cfg)
     if not list_only:
         missing = [g for g in glbs if not os.path.exists(g)]
         if missing:
@@ -352,17 +571,20 @@ def stage_mesh(spec, a, texture=True):
     prompt, idx = a["instance"].rsplit("_", 1)
     V, F, colors, V_full, C_full = load_glb(os.path.join(spec["sam3d_dir"], f"mesh_{stem}_{a['instance']}.glb"))
     mask = np.load(os.path.join(spec["sam3d_dir"], "sam3", stem, f"{prompt}.npy"))[int(idx)]
-    depth = np.load(os.path.join(spec["inputs"], "camera_depth.npy"))[..., 0]
+    depth = load_depth(spec)
     info = json.load(open(os.path.join(spec["inputs"], "camera_info.json")))
 
-    h_w, d_w, _ = measure(depth, info, mask)
+    h_w, d_w, _ = measure(depth, info, mask, a.get("support_z_override"))
     # 정합 전에 xy 중심, 바닥 z=0 으로 맞춘다 (정합/텍스처/USD 가 모두 이 프레임을 쓴다)
     off0 = np.array([*(V[:, :2].max(0) + V[:, :2].min(0)) / 2, V[:, 2].min()])
     V, V_full = V - off0, V_full - off0
     h_m, d_m = float(np.ptp(V[:, 2])), xy_diameter(V)
     mode = a.get("size_from") or ("diameter" if h_m / d_m < FLAT_RATIO else "both")
     reg = None
-    if "size" in a:                                   # 실측값을 직접 줄 때 (x, y, z)
+    if a.get("real_size"):                            # 자로 잰 실측 (cm): SAM3D 형태는 그대로, 크기만 맞춘다
+        s = real_size_scale(V, a["real_size"])
+        mode = "real_size"
+    elif "size" in a:                                 # 실측값을 직접 줄 때 (x, y, z)
         s = np.array(a["size"]) / np.ptp(V, axis=0)
         mode = "explicit"
     else:
@@ -397,6 +619,9 @@ def stage_mesh(spec, a, texture=True):
            "scale_baked": True}    # Step 3 에서 스케일을 맞추지 않는다 (asset_pool.is_scale_baked)
     if a.get("detection"):
         row["detection"] = a["detection"]
+    for key in ("source_detection", "gpt_candidate_index", "gpt_selected", "gpt_image"):
+        if key in a:
+            row[key] = a[key]
     if reg is not None:
         # 에셋 원점 = 메시 AABB 중심 (build_usd 가 AABB 중심으로 옮긴다). 정합 결과를 그 원점의 pose 로 바꾼다.
         R = Rotation.from_euler("z", reg["yaw"]).as_matrix()
@@ -440,7 +665,7 @@ def stage_align(spec, assets):
     report_path = os.path.join(spec["pool"], "sam3d_assets.json")
     report = json.load(open(report_path))
     rows = {r["model"]: r for r in report}
-    depth = np.load(os.path.join(spec["inputs"], "camera_depth.npy"))[..., 0]
+    depth = load_depth(spec)
     info = json.load(open(os.path.join(spec["inputs"], "camera_info.json")))
     rgb_path = os.path.join(spec["inputs"], "camera_rgb.png")
     if not os.path.exists(rgb_path):        # 입력 폴더에 RGB 가 없으면 SAM3D 입력(같은 카메라)을 쓴다
@@ -459,10 +684,24 @@ def stage_align(spec, assets):
         tex = str(d["tex"]) if "tex" in d else ""
         tex = cv2.imread(tex)[:, :, ::-1] if tex and os.path.exists(tex) else None
         print(f"[align] {a['category']}/{a['model']}")
+        # yaw_prior_deg (선택): yaw 를 이 각도 +-yaw_window_deg 에서만 찾는다 (task_twin: 메시 앞면이 카메라 쪽)
+        win = None
+        if a.get("yaw_prior_deg") is not None:
+            win = (np.radians(float(a["yaw_prior_deg"])), np.radians(float(a.get("yaw_window_deg", 45))))
         reg = align_pose_scale(V, d["faces"], d["uvs"] if len(d["uvs"]) else None, tex, depth, info, rgb, mask,
-                               native_log=native_log)
+                               native_log=native_log, yaw_window=win, pc_clip_rel=a.get("pc_clip_rel"),
+                               support_z_override=a.get("support_z_override"))
         rd = reg.pop("_renderer")
         k = np.array(reg["scale"])
+        if a.get("real_size"):
+            # 실측 크기를 준 물체: 크기는 그대로 두고 위치/방향만 정렬 결과를 쓴다
+            k = np.ones(3)
+            reg["scale"] = k.tolist()
+        elif a.get("uniform_scale"):
+            # 따로 찍은 사진으로 만든 에셋은 형태 비율이 정확하다. 축별 배율(투명/반사 물체의 depth 로 틀어지기 쉽다)
+            # 대신 기하평균 하나로 균일하게 맞춘다 (KIST: 집게 폭 10 cm, 컵/정수기 높이가 줄었다)
+            k = np.full(3, float(np.exp(np.mean(np.log(k)))))
+            reg["scale"] = k.tolist()
         cells = render_overlay(rd, reg["yaw"], np.array(reg["t"]), scale=k)
         before = render_overlay(rd, reg["yaw_only"]["yaw"], np.array(reg["yaw_only"]["t"]))
         # 배율을 굽는다 (바닥 z=0, xy 중심 기준이라 원점 규약이 그대로 유지된다)
@@ -470,6 +709,12 @@ def stage_align(spec, assets):
         np.savez(npz_path, **d)
         # 배치 pose: 정합 위치와 yaw, 바닥은 받침면 (Step 3 물리 안정화도 받침면에 내려놓는다).
         # 정합이 찾은 바닥 높이(bottom_offset)는 기록만 한다 (받침면 높이 보정은 아직 안 한다)
+        if a.get("yaw_offset_deg"):
+            # 정렬이 앞뒤를 못 가리는 물체(가는 집게, 단순한 윤곽의 정수기): spec 에서 준 만큼 yaw 를 더 돌린다.
+            # t 는 메시 xy 중심 기준이라 z 축으로 돌려도 위치는 그대로다
+            reg["yaw"] = float((reg["yaw"] + np.radians(float(a["yaw_offset_deg"])) + np.pi) % (2 * np.pi) - np.pi)
+            print(f"[align] {a['detection'] if 'detection' in a else a['model']}: yaw {a['yaw_offset_deg']} deg 더 돌림 -> "
+                  f"{np.degrees(reg['yaw']):.1f}")
         t_place = [reg["t"][0], reg["t"][1], reg["support_z"]]
         T_world, T_cam = asset_pose(d["verts"], reg["yaw"], t_place, info)
         row = rows[a["model"]]
@@ -533,9 +778,15 @@ def stage_usd(spec, a):
     # 상대경로 계산이 맞도록 설치 위치와 같은 <cat>/<model>/usd/ 레이아웃으로 만든다
     plain = os.path.join(spec["pool"], "_build", "stage", a["category"], a["model"], "usd",
                          f"{a['model']}.usd")
+    col_parts = [(d["col_verts"], d["col_faces"])]
+    if a.get("collision") == "coacd":
+        # 그릇/컵/냄비처럼 안이 빈 물체: 볼록 껍질 하나면 윗면이 막혀 안에 물체가 들어가지 않는다.
+        # CoACD 로 최종 크기 메시를 볼록 조각 여러 개로 나눠 충돌체로 쓴다 (build_usd 가 조각마다 convexHull)
+        col_parts = coacd_parts(d["verts"], d["faces"])
+        print(f"[usd] {a['category']}/{a['model']}: CoACD 충돌체 {len(col_parts)}조각")
     build_og_usd.build_usd(plain, a["category"], a["model"],
                            [(d["verts"], d["faces"], uvs, colors, tex, None)],
-                           [(d["col_verts"], d["col_faces"])], mass=float(a.get("mass", 0.3)))
+                           col_parts, mass=float(a.get("mass", 0.3)))
     dst = os.path.join(spec["pool"], "og_dataset", "objects", a["category"], a["model"],
                        "usd", f"{a['model']}.encrypted.usd")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -716,11 +967,35 @@ def main():
     if "mesh" in stages:
         report = [stage_mesh(spec, a, texture=not args.no_texture) for a in assets]
         os.makedirs(spec["pool"], exist_ok=True)
-        with open(os.path.join(spec["pool"], "sam3d_assets.json"), "w") as f:
+        report_path = os.path.join(spec["pool"], "sam3d_assets.json")
+        if args.only and os.path.exists(report_path):
+            replacements = {r["model"]: r for r in report}
+            old = json.load(open(report_path))
+            report = [replacements.pop(r["model"], r) for r in old] + list(replacements.values())
+        with open(report_path, "w") as f:
             json.dump(report, f, indent=2)
     if "align" in stages:
         stage_align(spec, assets)
+    if ("mesh" in stages or "align" in stages) and ("usd" in stages or "render" in stages):
+        # Open3D/TBB alignment initializes worker pools which can deadlock Kit
+        # startup. Start the simulator in a fresh interpreter after CPU stages.
+        import subprocess
+        rest = [s for s in stages if s not in ("sam3d", "mesh", "align")]
+        cmd = [sys.executable, os.path.abspath(__file__), "--spec", os.path.abspath(_abs(args.spec)),
+               "--stages", ",".join(rest), "--n-views", str(args.n_views), "--margin", str(args.margin)]
+        if args.only:
+            cmd += ["--only", *args.only]
+        render_env = dict(os.environ)
+        if os.getenv('PRISM_GPU_LOCK_DIR'):
+            render_env['CUDA_VISIBLE_DEVICES'] = os.getenv('PRISM_RENDER_CUDA_VISIBLE_DEVICES', '0')
+        result = subprocess.run(cmd, env=render_env)
+        if result.returncode:
+            raise SystemExit(result.returncode)
+        return
     if "usd" in stages or "render" in stages:
+        from our_method.utils.gpu_slot import gpu_slot
+        gpu_reservation = gpu_slot()
+        gpu_reservation.__enter__()
         import omnigibson as og
         og.launch()
         if "usd" in stages:

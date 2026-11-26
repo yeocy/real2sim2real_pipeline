@@ -1,0 +1,47 @@
+# 모든 상대경로는 이 YAML 파일의 폴더 기준.
+# 기존 씬 생성 설정과 별개. ON으로 바꾸고 이 파일로 독립 실행한다.
+# python our_method_test/augment_scene.py --config our_method_test/configs/augmentation_milk.yaml
+augmentation:
+  enabled: false
+  factor: F1                      # F1 형태 / F2 색상 / F3 자세 / F5 배경
+  instruction: pick up the milk and place it in the basket
+  scene: ../libero_twin_scene/07_pick_up_the_milk_and_place_it_in_the_basket/step_3_output/scene_0/scene_0_info.json
+  step_1: ../libero_twin_scene/07_pick_up_the_milk_and_place_it_in_the_basket/step_1_output/step_1_output_info.json
+  inputs_dir: ../inputs_libero_twin_scene/07_pick_up_the_milk_and_place_it_in_the_basket
+  source_pool: ../libero_twin_scene/07_pick_up_the_milk_and_place_it_in_the_basket/sam3d_pool
+  output_dir: ../augmentation_output/milk
+  gpus: auto
+  use_cache: true
+  selection:
+    roles: [manipulated, target]    # 조작 물체와 목적지. 조작 물체만이면 [manipulated]
+    model: gpt-6-luna
+    use_cache: true
+  gpt_image:
+    model: gpt-6-luna
+    image_model: gpt-image-1
+    workers: 4
+    use_cache: true
+    # 후보 개수는 파이프라인에서 객체당 정확히 3개로 고정한다.
+  pose:
+    n_scenes: 3
+    seed: 42
+    translation_m: [0.03, 0.10]
+    yaw_deg: [-30, 30]
+    clearance_m: 0.005
+    max_trials: 2000
+    depth:
+      same_view: true             # GT와 RGB는 같은 카메라 시점, 같은 화각
+      prediction: null           # 추정 float depth .npy. null이면 RGB -> UniDepthV2 추론
+      gt_depth: null             # null이면 inputs_dir/camera_depth.npy (미터, planar z)
+      support_mask: null         # null이면 Step 1 floor_mask (작업면)
+      max_relative_error: 0.15
+      device: cuda
+  background:
+    source_dir: ../libero_twin_scene/07_pick_up_the_milk_and_place_it_in_the_basket/background
+    image_model: gpt-image-1
+    mesh_stride: 2
+    use_cache: true
+    prompts:
+      - Change the table surface to light oak grain and walls to a subtle beige plaster texture
+      - Change the table surface to gray stone texture and walls to a pale blue painted texture
+      - Change the table surface to dark walnut grain and walls to an off-white wallpaper texture

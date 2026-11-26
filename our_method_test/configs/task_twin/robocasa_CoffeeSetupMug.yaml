@@ -1,0 +1,14 @@
+# task_twin: RoboCasa CoffeeSetupMug (조작 물체 + 목적지 물체만 SAM3D, 나머지는 배경)
+#   python -m our_method.task_twin.pipeline --config our_method_test/configs/task_twin/robocasa_CoffeeSetupMug.yaml
+input_dir: inputs_robocasa/CoffeeSetupMug          # extract_robocasa_inputs.py (로봇 숨김 RGB + GT depth + GT 카메라)
+out_dir: task_twin/robocasa/CoffeeSetupMug
+instruction: null                      # null 이면 camera_info.json 의 task_description
+gpt_version: "6-luna"
+reconstruct_roles: [manipulated, target]   # 조작 물체 + 목적지 물체를 SAM3D 로
+fixed_roles: [target]                       # 목적지 물체는 고정
+segment: {min_score: 0.3}
+sam3d: {gpus: auto, image: null}
+gpt_image: {enabled: true, n_candidates: 3, max_rounds: 3}   # GPT 로 물체를 다시 그려 SAM3D 입력으로. 사진과 다르면 다시 (최대 3회)
+background: {model: gpt-image-1.5, dilation: 9}
+scene: {settle_steps: 300}
+gs: {enabled: true, iters: 2000}

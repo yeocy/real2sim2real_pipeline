@@ -1,0 +1,12 @@
+augmentation:
+  enabled: true
+  source_scene: /home/yeocy/robotics/LLMforMani/Simulation/airlab_twin/our_method_test/libero_twin_scene/07_pick_up_the_milk_and_place_it_in_the_basket
+  predictions: /home/yeocy/robotics/LLMforMani/Simulation/airlab_twin/experiments/libero_object_milk_v2_groot_eval/exp1_batch01/vlm/failed_rollouts/top1_simple.json
+  output_dir: /home/yeocy/robotics/LLMforMani/Simulation/airlab_twin/experiments/libero_object_milk_v2_groot_eval/augmentation_iter1_top1_work
+  delivery_dir: /home/yeocy/robotics/LLMforMani/Simulation/airlab_twin/our_method_test/libero_twin_scene/07_pick_up_the_milk_and_place_it_in_the_basket/GR00T/Iter1/iter1_augmentation_top1
+  gpt_image:
+    image_model: gpt-image-2
+  background:
+    image_model: gpt-image-2
+  single_scene: true
+  create_archive: false

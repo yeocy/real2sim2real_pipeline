@@ -3,7 +3,10 @@ LIBERO-10 의 10개 task 각각에 대해 airlab_twin 파이프라인 입력을 
 
 출력 (inputs_kist_twin_full 과 같은 형식):
   <out>/<NN>_<bddl 이름>/
-    camera_rgb.png       agentview RGB (H x W)
+    camera_rgb.png       agentview RGB (H x W), 로봇 제거
+    camera_rgb_sam3d.png 같은 카메라 고해상도 (SAM3D 입력, --sam3d_res)
+    camera_rgb_with_robot.png 같은 카메라, 로봇 포함 (twin 비교용)
+    robot_pose.json      카메라/robot0_link0 pose + 관절 (place_robot_from_extrinsic.py 입력)
     camera_depth.npy     metric depth (m), (H, W, 1)
     camera_depth.png     depth 정규화 시각화
     camera_info.json     카메라 pose (opengl, xyzw) + intrinsics + task_description
@@ -17,7 +20,7 @@ init state 는 benchmark 의 기본 init_states[idx].
 
 실행 (libero conda env):
   LIBERO_CONFIG_PATH=<config 디렉토리> PYTHONPATH=<원본 LIBERO 경로> \
-  MUJOCO_GL=egl python extract_libero10_inputs.py --out inputs_libero_10
+  MUJOCO_GL=egl python extract_libero10_inputs.py --out inputs_libero_twin_scene
 """
 
 import argparse
@@ -132,8 +135,7 @@ def extract_task(task_suite, task_id, args):
 
     sim = env.sim
     cam_id = sim.model.camera_name2id(args.cam)
-    if not args.keep_robot:
-        hide_robot(sim)
+    # 카메라 framing 은 물체/고정물만 보므로 로봇 유무와 무관하다. 먼저 잡고, 로봇이 있는 상태를 기록한다.
     if not args.keep_cam:
         inner = env.env
         roots = [o.root_body for name, o in {**inner.objects_dict, **inner.fixtures_dict}.items()
@@ -141,12 +143,41 @@ def extract_task(task_suite, task_id, args):
         centers, radii = scene_spheres(sim, roots)
         frame_camera(sim, cam_id, centers, radii, args.elev, args.azim, args.margin)
 
+    # 로봇 pose (place_robot_from_extrinsic.py 가 카메라 extrinsic 으로 twin 씬에 옮긴다) + 로봇 포함 사진
+    def body_pose(name):
+        b = sim.model.body_name2id(name)
+        q = sim.data.body_xquat[b]
+        return {"position": [float(v) for v in sim.data.body_xpos[b]],
+                "orientation": [float(q[1]), float(q[2]), float(q[3]), float(q[0])]}
+    jn = [sim.model.joint_id2name(j) for j in range(sim.model.njnt)]
+    joints = {n: float(sim.data.qpos[sim.model.jnt_qposadr[sim.model.joint_name2id(n)]])
+              for n in jn if n and (n.startswith("robot0_joint") or n.startswith("gripper0"))}
+    robot_pose = {
+        "camera": {"position": [float(v) for v in sim.data.cam_xpos[cam_id]],
+                   "orientation": [float(v) for v in Rotation.from_matrix(
+                       sim.data.cam_xmat[cam_id].reshape(3, 3)).as_quat()]},
+        "robot0_base": body_pose("robot0_base"), "robot0_link0": body_pose("robot0_link0"), "joints": joints,
+    }
+    with open(os.path.join(out_dir, "robot_pose.json"), "w") as f:
+        json.dump(robot_pose, f, indent=2)
+    rgb_r, _ = sim.render(width=args.res, height=args.res, camera_name=args.cam, depth=True)
+    cv2.imwrite(os.path.join(out_dir, "camera_rgb_with_robot.png"),
+                cv2.cvtColor(np.ascontiguousarray(np.flipud(rgb_r)), cv2.COLOR_RGB2BGR))
+
+    if not args.keep_robot:
+        hide_robot(sim)
+
     # robosuite(opengl) 렌더는 상하 반전 -> flipud 로 일반 이미지 좌표계로
     rgb, zbuf = sim.render(width=args.res, height=args.res, camera_name=args.cam, depth=True)
     rgb = np.ascontiguousarray(np.flipud(rgb))
     depth = np.flipud(depth_to_meters(sim, zbuf))[..., None].astype(np.float32)
 
     cv2.imwrite(os.path.join(out_dir, "camera_rgb.png"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    # SAM3D 입력용 고해상도 (같은 카메라). 작은 물체가 1024 에서는 수십~100 px 이라 SAM3D 품질이 떨어진다
+    if args.sam3d_res:
+        rgb_h, _ = sim.render(width=args.sam3d_res, height=args.sam3d_res, camera_name=args.cam, depth=True)
+        cv2.imwrite(os.path.join(out_dir, "camera_rgb_sam3d.png"),
+                    cv2.cvtColor(np.ascontiguousarray(np.flipud(rgb_h)), cv2.COLOR_RGB2BGR))
     np.save(os.path.join(out_dir, "camera_depth.npy"), depth)
     lo, hi = float(depth.min()), float(depth.max())
     cv2.imwrite(
@@ -161,12 +192,13 @@ def extract_task(task_suite, task_id, args):
 
     camera_info = {
         "source": "libero",
-        "task_suite": "libero_10",
+        "task_suite": args.suite,
         "task_id": task_id,
         "task_name": task.name,
         "bddl_file": bddl,
         "init_state_idx": args.init_idx,
         "robot_removed": not args.keep_robot,
+        "camera_reframed": not args.keep_cam,
         "task_description": task.language,
         "camera": {
             "position": [float(v) for v in pos],
@@ -193,6 +225,16 @@ def extract_task(task_suite, task_id, args):
             "shape": list(depth.shape),
         },
     }
+    wrist_id = sim.model.camera_name2id("robot0_eye_in_hand")
+    wrist_quat = np.asarray(sim.model.cam_quat[wrist_id], dtype=float)
+    wrist_quat /= np.linalg.norm(wrist_quat)
+    camera_info["wrist_camera"] = {
+        "name": "robot0_eye_in_hand", "fov_y_deg": float(sim.model.cam_fovy[wrist_id]),
+        "fov_source": "LIBERO MuJoCo camera model at input extraction",
+        "parent_body": sim.model.body_id2name(int(sim.model.cam_bodyid[wrist_id])),
+        "pose_in_parent": {"position": sim.model.cam_pos[wrist_id].tolist(),
+                           "quaternion_xyzw": wrist_quat[[1, 2, 3, 0]].tolist()},
+    }
     with open(os.path.join(out_dir, "camera_info.json"), "w") as f:
         json.dump(camera_info, f, indent=2)
 
@@ -210,6 +252,8 @@ def extract_task(task_suite, task_id, args):
     with open(os.path.join(out_dir, "scene_info.json"), "w") as f:
         json.dump(scene_info, f, indent=2)
 
+    from write_libero_info import write_libero_info
+    write_libero_info(out_dir)
     env.close()
     print(f"[{task_id}] {task.language}\n    -> {out_dir}  depth {lo:.3f}~{hi:.3f} m")
     return {"task_id": task_id, "task_description": task.language, "dir": os.path.basename(out_dir)}
@@ -217,7 +261,8 @@ def extract_task(task_suite, task_id, args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default="inputs_libero_10")
+    ap.add_argument("--out", default="inputs_libero_twin_scene")
+    ap.add_argument("--suite", default="libero_10", help="LIBERO suite (libero_10, libero_object, libero_goal, ...)")
     ap.add_argument("--cam", default="agentview")
     ap.add_argument("--res", type=int, default=1024)
     ap.add_argument("--init_idx", type=int, default=0)
@@ -227,10 +272,12 @@ def main():
     ap.add_argument("--elev", type=float, default=45.0, help="카메라 앙각(deg)")
     ap.add_argument("--azim", type=float, default=0.0, help="카메라 방위각(deg), 0 = +x 쪽(agentview 방향)")
     ap.add_argument("--margin", type=float, default=0.9, help="반화각 대비 사용 비율")
+    ap.add_argument("--sam3d_res", type=int, default=2048,
+                    help="SAM3D 입력용 고해상도 사진(camera_rgb_sam3d.png) 해상도. 0 이면 안 만든다")
     ap.add_argument("--tasks", type=int, nargs="*", default=None, help="기본: 전체 10개")
     args = ap.parse_args()
 
-    task_suite = benchmark.get_benchmark_dict()["libero_10"]()
+    task_suite = benchmark.get_benchmark_dict()[args.suite]()
     ids = args.tasks if args.tasks else range(task_suite.n_tasks)
     index = [extract_task(task_suite, i, args) for i in ids]
     os.makedirs(args.out, exist_ok=True)
