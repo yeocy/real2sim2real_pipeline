@@ -33,3 +33,14 @@ our_method_test/*.zip
 # 백업 파일
 *.bak
 *.bak2
+
+
+###############
+# 비밀키 / 로컬 캐시
+API_KEYS.txt
+.pytest_cache/
+
+# 실험 결과물·전달용 산출물 (용량 큼, 코드 아님)
+experiments/
+exports/
+our_method_test/*.tar.gz
