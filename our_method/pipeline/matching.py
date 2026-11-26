@@ -78,9 +78,14 @@ class DigitalCousinMatcher:
         save_dir=None,
         start_at_name=None,
         asset_pool=None,
+        skip_objs=None,
     ):
         """
         Run the digital cousin matching pipeline.
+
+        skip_objs (None or list/str): 매칭하지 않을 Step 1 검출 이름 (쉼표 구분 문자열도 된다).
+            SAM3D 생성 모드에서 Step 1.5 필터가 discard 한 물체를 넘긴다. 이 물체들은 풀에 에셋이 없고
+            Step 3 에서도 배치하지 않는다.
 
         1. Use CLIP to find top-K dataset categories per object.
         2. For each object, use the feature matcher + GPT to select model and pose.
@@ -95,6 +100,10 @@ class DigitalCousinMatcher:
         self.gpt_select_cousins = gpt_select_cousins
         self.n_cousins_link_count_threshold = n_cousins_link_count_threshold
         self.start_at_name = start_at_name
+        if isinstance(skip_objs, str):
+            skip_objs = [n for n in skip_objs.split(",") if n]
+        self.skip_objs = set(skip_objs or [])
+        self.skipped = []
         # Retrieval 후보의 출처. asset_pool 이 None 이면 기존 assets/ 전체와 동일하다.
         self.asset_pool = resolve_asset_pool(asset_pool, verbose=self.verbose)
 
@@ -173,6 +182,13 @@ class DigitalCousinMatcher:
             )
         )
 
+        # SAM3D reconstructs one rigid mesh per detection, including closed cabinets.
+        # Such assets cannot require a pool of articulated models with door counts.
+        from our_method.utils.asset_pool import sam3d_pose
+        for idx in list(self.articulation_counts):
+            if sam3d_pose(self.names[idx]) is not None:
+                log.info(f"[SAM3D] Matching {self.names[idx]} as its reconstructed rigid asset")
+                self.articulation_counts.pop(idx)
         articulation_indexes = list(self.articulation_counts.keys())
         non_articulation_indexes = [
             idx for idx in range(len(self.phrases_recaptioned))
@@ -248,7 +264,15 @@ class DigitalCousinMatcher:
                     should_start = True
                 else:
                     continue
-            
+
+            # 매칭하지 않을 물체: 호출 측이 뺀 것(skip_objs), 또는 풀에 맞는 카테고리가 없어
+            # _compute_topk_categories 가 후보를 만들지 못한 것 (예: 관절 물체인데 풀에 관절 카테고리가 없음)
+            if name in self.skip_objs or name not in self.selected_categories:
+                reason = "skip_objs" if name in self.skip_objs else "풀에 후보 카테고리 없음"
+                log.warning(f"[Step 2] {name} 매칭 건너뜀 ({reason})")
+                self.skipped.append({"name": name, "reason": reason})
+                continue
+
             success = self._process_single_object(
                 instance_idx=instance_idx,
                 n_instances=n_instances,
@@ -723,15 +747,18 @@ class DigitalCousinMatcher:
 
 
     def _save_step2_outputs(self) -> str:
+        skipped = {r["name"] for r in self.skipped}
+        matched = [n for n in self.names if n not in skipped]
         step_2_output_info = {
             "metadata": {
                 "n_cousins": self.n_digital_cousins,
-                "n_objects": len(self.names),
+                "n_objects": len(matched),
+                "skipped": self.skipped,
             },
             "objects": {},
         }
 
-        for name in self.names:
+        for name in matched:
             obj_cousin_results_path = f"{self.save_dir}/{name}/cousin_results.json"
             with open(obj_cousin_results_path, "r") as f:
                 obj_cousin_results = json.load(f)

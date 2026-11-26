@@ -1,6 +1,7 @@
 
 # --- Standard library imports ---
 import os
+import re
 import json
 import multiprocessing
 from pathlib import Path
@@ -62,6 +63,15 @@ class RealWorldExtractor:
     SAM_MASK_SELECTION = "best_score"
     # 재캡션용 크롭의 배경색. 검정이면 어두운 물체(검은 인덕션)가 배경에 묻힌다.
     RECAPTION_BG_COLOR = (130, 130, 130)
+    # 빠진 물체 복구 (_recover_missed_objects)
+    RECOVER_ROUNDS = 2                 # GPT 에게 "박스 없는 물체" 를 묻는 횟수 (새로 찾은 게 없으면 멈춘다)
+    RECOVER_CROP_PAD = 3.0             # GPT 박스 주변을 박스 크기의 이 배수만큼 넓혀 자른다 (GPT 박스는 수십 px 어긋난다)
+    RECOVER_CROP_MIN_PX = 320          # 자른 영역의 최소 크기
+    RECOVER_BOX_THRESHOLD = 0.2        # 크롭 재검출의 GroundingDINO 박스/텍스트 기준 (전체 검출 0.3/0.25 보다 낮춘다)
+    RECOVER_MAX_BOX_RATIO = 4.0        # 재검출 박스가 GPT 박스 면적의 이 배수보다 크면 다른 영역(테이블 등)으로 본다
+    RECOVER_MAX_AREA = 0.2             # 복구 마스크가 이미지의 이 비율보다 크면 버린다 (물체가 아님)
+    RECOVER_DUP_OVERLAP = 0.5          # 기존 마스크와 이 비율 이상 겹치면 이미 검출된 물체로 본다
+    RECOVER_DUP_SIZE_RATIO = 4.0       # 단, 새 마스크보다 이 배수 이하로 큰 기존 마스크만 비교한다 (큰 영역은 중복 아님)
 
 
     def __init__(self, feature_matcher, gpt=None, verbose: bool = False):
@@ -78,12 +88,15 @@ class RealWorldExtractor:
         input_depth_path,
         captions=None,
         camera_intrinsics_matrix=None,
+        camera_info=None,
         depth_image=None,
         depth_model="UniDepthV2",
         depth_max_limit=20.0,
         filter_backsplash=True,
         infer_mounting_type=True,
         infer_aligned_wall=True,
+        recover_missed_objects=True,
+        refine_contents=False,
         save_dir=None,
         visualize=False,
     ):
@@ -94,7 +107,10 @@ class RealWorldExtractor:
         self.filter_backsplash = filter_backsplash
         self.infer_mounting_type = infer_mounting_type
         self.infer_aligned_wall = infer_aligned_wall
+        self.recover_missed_objects = recover_missed_objects
+        self.refine_contents = refine_contents
         self.camera_intrinsics_matrix = camera_intrinsics_matrix
+        self.camera_info = camera_info
         self.captions = captions
         self.visualize = visualize
         self.save_dir = prepare_output_dir(self.input_path, save_dir, "step_1_output")
@@ -121,8 +137,15 @@ class RealWorldExtractor:
 
         self._predict_boxes_with_gsam()
         self._postprocess_boxes_and_masks()
+        if self.recover_missed_objects and self.gpt is not None:
+            self._recover_missed_objects()
+        self.content_groups = None
+        if self.refine_contents and self.gpt is not None:
+            self._refine_container_contents()
 
         self._assign_object_names()
+        if self.content_groups is not None:
+            self._save_content_groups()
         if self.verbose:
             log.info(f"Remaining phrases after pruning: {self.phrases}")
             log.info(f"Object names: {self.names}")
@@ -696,11 +719,195 @@ class RealWorldExtractor:
 
         self.masks = masks
 
+    def _recover_missed_objects(self):
+        """검출에서 빠진 물체를 GPT 로 찾아 다시 검출한다.
+
+        GroundingDINO 는 캡션이 일반적이거나(예: 'cardboard box') 물체가 작으면 그 캡션을 큰 영역(테이블 등)에
+        붙이고 정작 물체에는 박스를 내지 않는다 (LIBERO-10 07: 크림치즈 상자가 통째로 빠짐).
+          1) 현재 박스를 그린 이미지를 GPT 에 보여 주고 박스가 없는 물체를 (캡션, 대략의 박스)로 받는다.
+          2) 그 박스 주변을 잘라(작은 물체가 커지도록) 그 캡션으로 GroundingDINO 를 다시 돌린다.
+             박스가 안 나오면 GPT 박스를 그대로 쓴다.
+          3) 그 박스로 SAM 마스크를 만든다. 너무 크거나(물체 아님) 기존 마스크와 많이 겹치면(이미 검출) 버린다.
+        결과: <segmentation_dir>/missed_objects.json, recover_round<k>_before.png
+        """
+        H, W = self.image_source.shape[:2]
+        report = {"rounds": []}
+        for rnd in range(self.RECOVER_ROUNDS):
+            boxes_xyxy = box_convert(self.boxes, in_fmt="cxcywh", out_fmt="xyxy").numpy() if len(self.boxes) else \
+                np.zeros((0, 4))
+            ann_path = f"{self.segmentation_dir}/recover_round{rnd}_before.png"
+            cv2.imwrite(ann_path, annotate(image_source=self.image_source, boxes=self.boxes,
+                                           phrases=[f"{p}" for p in self.phrases]))
+            resp = self.gpt(self.gpt.payload_find_missed_objects(ann_path, self.input_path), verbose=self.verbose)
+            m = re.search(r"\{.*\}", resp or "", re.S)
+            try:
+                missed = json.loads(m.group(0)).get("missed", []) if m else []
+            except json.JSONDecodeError:
+                missed = []
+            added = []
+            rows = []
+            for item in missed:
+                caption = str(item.get("caption", "")).strip().lower()
+                box = item.get("box")
+                if not caption or not isinstance(box, (list, tuple)) or len(box) != 4:
+                    continue
+                gx0, gy0, gx1, gy1 = (np.clip(np.array(box, dtype=np.float64) / 1000.0, 0, 1) *
+                                      np.array([W, H, W, H]))
+                if gx1 - gx0 < 2 or gy1 - gy0 < 2:
+                    continue
+                row = {"caption": caption, "gpt_box_px": [gx0, gy0, gx1, gy1]}
+                # 2) GPT 박스 주변 크롭에서 그 캡션으로 다시 검출
+                bw, bh = gx1 - gx0, gy1 - gy0
+                px = max(bw * self.RECOVER_CROP_PAD, (self.RECOVER_CROP_MIN_PX - bw) / 2, 0)
+                py = max(bh * self.RECOVER_CROP_PAD, (self.RECOVER_CROP_MIN_PX - bh) / 2, 0)
+                cx0, cy0 = int(max(gx0 - px, 0)), int(max(gy0 - py, 0))
+                cx1, cy1 = int(min(gx1 + px, W)), int(min(gy1 + py, H))
+                crop_path = f"{self.segmentation_dir}/recover_crop_{rnd}_{len(rows)}.png"
+                Image.fromarray(self.image_source[cy0:cy1, cx0:cx1]).save(crop_path)
+                _, crop_t = load_image(crop_path)
+                th = (self.fm.gsam.box_threshold, self.fm.gsam.text_threshold)
+                self.fm.gsam.box_threshold = self.fm.gsam.text_threshold = self.RECOVER_BOX_THRESHOLD
+                try:
+                    cb, cl, _ = self.fm.gsam.predict_boxes(crop_t, caption)
+                finally:
+                    self.fm.gsam.box_threshold, self.fm.gsam.text_threshold = th
+                xyxy = None
+                if len(cb):
+                    cbx = box_convert(cb, in_fmt="cxcywh", out_fmt="xyxy").numpy() * \
+                        np.array([cx1 - cx0, cy1 - cy0, cx1 - cx0, cy1 - cy0]) + np.array([cx0, cy0, cx0, cy0])
+                    # GPT 박스는 위치가 수십 px 어긋날 수 있다: 크기가 비슷한 박스 중 GPT 박스 중심에 가장 가까운 것.
+                    # 너무 큰 박스(테이블처럼 넓은 영역)는 뺀다
+                    gcx, gcy = (gx0 + gx1) / 2, (gy0 + gy1) / 2
+                    ok = [i for i, b in enumerate(cbx)
+                          if (b[2] - b[0]) * (b[3] - b[1]) <= self.RECOVER_MAX_BOX_RATIO * bw * bh]
+                    if ok:
+                        i = min(ok, key=lambda k: np.hypot((cbx[k][0] + cbx[k][2]) / 2 - gcx,
+                                                           (cbx[k][1] + cbx[k][3]) / 2 - gcy))
+                        xyxy, row["source"], row["dino_logit"] = cbx[i], "dino_crop", float(cl[i])
+                        row["dino_box_px"] = cbx[i].tolist()
+                if xyxy is None:
+                    xyxy, row["source"] = np.array([gx0, gy0, gx1, gy1]), "gpt_box"
+                # 3) SAM 마스크
+                cxcywh = torch.tensor([[(xyxy[0] + xyxy[2]) / 2 / W, (xyxy[1] + xyxy[3]) / 2 / H,
+                                        (xyxy[2] - xyxy[0]) / W, (xyxy[3] - xyxy[1]) / H]], dtype=torch.float32)
+                ms, sc = self.fm.gsam.predict_segmentation(self.image_source, cxcywh, multimask_output=True,
+                                                           return_scores=True)
+                mask = ms[0][int(np.argmax(sc[0]))].astype(bool)
+                area = int(mask.sum())
+                row["mask_area"] = area
+                if area == 0 or area > self.RECOVER_MAX_AREA * H * W:
+                    row["result"] = "rejected: mask area"
+                    rows.append(row)
+                    continue
+                # 중복 = 크기가 비슷한 기존 마스크와 많이 겹칠 때만. 훨씬 큰 마스크(테이블처럼 잡힌 검출)가 덮고 있는
+                # 것은 중복이 아니다 (LIBERO-10 07: 테이블 전체로 잡힌 'cardboard box' 마스크가 상자를 덮음)
+                dup = max([mask_intersection_area(mask, mm) / area for mm in self.masks
+                           if mask_area(mm) <= self.RECOVER_DUP_SIZE_RATIO * area] + [0.0])
+                if dup >= self.RECOVER_DUP_OVERLAP:
+                    row["result"] = f"rejected: overlaps existing detection ({dup:.2f})"
+                    rows.append(row)
+                    continue
+                # 큰 마스크가 새 물체를 덮고 있으면 그 부분을 빼서 마스크끼리 겹치지 않게 한다
+                for k, mm in enumerate(self.masks):
+                    if mask_area(mm) > self.RECOVER_DUP_SIZE_RATIO * area and mask_intersection_area(mask, mm) > 0:
+                        self.masks[k] = mm & ~mask
+                self.boxes = torch.cat((self.boxes, cxcywh.to(self.boxes.dtype)))
+                self.logits = torch.cat((self.logits, torch.tensor([row.get("dino_logit", 0.0)],
+                                                                   dtype=self.logits.dtype)))
+                self.masks.append(mask)
+                self.phrases.append(caption)
+                if caption not in self.detected_objs:
+                    self.detected_objs[caption] = None
+                row["result"] = "added"
+                rows.append(row)
+                added.append(caption)
+            report["rounds"].append({"gpt_missed": missed, "objects": rows})
+            if self.verbose:
+                log.info(f"[recover] round {rnd}: GPT 가 찾은 빠진 물체 {[r['caption'] for r in rows]} -> 추가 {added}")
+            if not added:
+                break
+        with open(f"{self.segmentation_dir}/missed_objects.json", "w") as f:
+            json.dump(report, f, indent=2, cls=NumpyTorchEncoder)
+
+    def _refine_container_contents(self):
+        """내용물이 담긴 용기를 확대해서 SAM3 로 다시 나눈다 (content_refine.py). 용기는 빈 용기로, 조각은 각각 새 검출로."""
+        from our_method.pipeline.content_refine import refine_contents
+        out_dir = f"{self.segmentation_dir}/content_refine"
+        masks, phrases, remap, report = refine_contents(
+            self.image_source, [np.asarray(m, dtype=bool) for m in self.masks], list(self.phrases), self.gpt, out_dir,
+            verbose=self.verbose)
+        H, W = self.image_source.shape[:2]
+        boxes, logits = [], []
+        old_logits = {new: float(self.logits[old]) for old, new in enumerate(remap) if new is not None}
+        for k, m in enumerate(masks):
+            ys, xs = np.nonzero(m)
+            boxes.append([(xs.min() + xs.max()) / 2 / W, (ys.min() + ys.max()) / 2 / H,
+                          (xs.max() - xs.min() + 1) / W, (ys.max() - ys.min() + 1) / H])
+            logits.append(old_logits.get(k, 0.0))
+        self.boxes = torch.tensor(boxes, dtype=self.boxes.dtype)
+        self.logits = torch.tensor(logits, dtype=self.logits.dtype)
+        self.masks = masks
+        self.phrases = phrases
+        for p in phrases:
+            if p not in self.detected_objs:
+                self.detected_objs[p] = None
+        self.content_groups = report
+
+    def _save_content_groups(self):
+        """refine.json 에 검출 이름을 채운다 (Step 1.5 gpt_image 가 빈 용기/조각을 구분하는 데 쓴다)"""
+        rep = self.content_groups
+        for g in rep["groups"]:
+            g["container_name"] = self.names[g["container"]] if g["container"] is not None else None
+            g["piece_names"] = [self.names[k] for k in g["pieces"] if k is not None]
+        with open(f"{self.segmentation_dir}/content_refine/refine.json", "w") as f:
+            json.dump(rep, f, indent=1)
+        if self.verbose:
+            for g in rep["groups"]:
+                log.info(f"[content_refine] {g['container_name']}: 조각 {g['piece_names']}")
+
+    @staticmethod
+    def _word_match(t, w):
+        """DINO 토큰 조각 t 와 캡션 단어 w 가 같은 단어인가 (하위 토큰 '##top' -> 'top' 은 'stovetop' 의 일부)."""
+        return t == w or (min(len(t), len(w)) >= 3 and (t in w or w in t))
+
+    def _normalize_phrases_to_captions(self):
+        """GroundingDINO 가 낸 이름을 GPT 캡션 중 가장 가까운 것으로 되돌린다.
+
+        DINO 는 박스 이름을 캡션 원문에서 다시 뽑지 않고, 점수가 기준을 넘은 토큰 조각을 이어 붙인다. 그래서
+        하위 토큰('stovetop' -> 'stove' + '##top')이나 다른 캡션의 단어가 섞인 이름이 나온다
+        (LIBERO-10 08: '##top espresso maker', 'electric stove stoveo', 'electric stove stovetop espresso maker').
+        이름의 단어와 가장 많이 겹치는 캡션(같으면 캡션 단어 중 겹치는 비율이 큰 것)을 고른다. 겹치는 캡션이
+        없으면 DINO 이름을 그대로 둔다 (아래 _assign_object_names 가 prim 규칙에 맞게 정리한다).
+        """
+        captions = list(self.detected_objs.keys())
+        self.phrases_dino = list(self.phrases)
+        out = []
+        for phrase in self.phrases:
+            toks = [t for t in re.sub(r"[^a-z0-9 ]+", " ", phrase.lower()).split() if t]
+            best, best_key = phrase, (0, 0.0)
+            for cap in captions:
+                words = re.sub(r"[^a-z0-9 ]+", " ", cap.lower()).split()
+                if not words:
+                    continue
+                hit = sum(any(self._word_match(t, w) for t in toks) for w in words)
+                key = (hit, hit / len(words))
+                if hit and key > best_key:
+                    best, best_key = cap, key
+            out.append(best)
+        changed = [(a, b) for a, b in zip(self.phrases, out) if a != b]
+        if changed and self.verbose:
+            log.info(f"DINO 이름 -> GPT 캡션: {changed}")
+        self.phrases = out
+
     def _assign_object_names(self):
+        # 이름은 USD prim 이름으로도 쓰인다 (Step 3: /World/scene_0/<name>): 영소문자/숫자/'_' 만, 글자로 시작
+        self._normalize_phrases_to_captions()
         category_counts = {}
         names = []
         for phrase in self.phrases:
-            category = phrase.replace(" ", "_").replace("-", "_")
+            category = re.sub(r"[^a-z0-9]+", "_", phrase.lower()).strip("_") or "object"
+            if not category[0].isalpha():
+                category = f"obj_{category}"
             idx = category_counts.get(category, 0)
             category_counts[category] = idx + 1
             names.append(f"{category}_{idx}")
@@ -717,8 +924,22 @@ class RealWorldExtractor:
             obj_points.append(pc_obj_median)
 
         floor2obj_vec = np.mean(obj_points, axis=0) - self.pc_floor_mean
-        z_dir = np.sign(np.dot(floor2obj_vec, self.z_dir_plane)) * self.z_dir_plane
-
+        if self.camera_info is not None:
+            # 카메라 extrinsic 이 있으면 위쪽 방향은 추정하지 않고 그대로 쓴다: 월드 +z 를 카메라 프레임으로.
+            # camera_info 는 opengl(x 오른쪽, y 위, -z 전방), 여기 점군은 opencv(x 오른쪽, y 아래, z 전방)
+            R_wc = T.quat2mat(np.array(self.camera_info["camera"]["orientation"], dtype=np.float64))
+            z_dir = (np.asarray(R_wc).T @ np.array([0.0, 0.0, 1.0])) * np.array([1.0, -1.0, -1.0])
+            z_dir = z_dir / np.linalg.norm(z_dir)
+            if self.verbose:
+                log.info(f"z-direction 을 카메라 extrinsic 으로 정함 (받침면 법선과의 각도 "
+                         f"{np.degrees(np.arccos(min(abs(np.dot(z_dir, self.z_dir_plane)), 1.0))):.1f} deg)")
+        else:
+            # extrinsic 이 없으면 받침면 법선을 쓰고, 부호(위/아래)는 카메라로 정한다: 카메라(점군 원점)는 받침면 위.
+            # 예전에는 "검출 앞 3개 물체가 받침면 위" 로 정했는데, 배경 물체(테이블 뒤 방 바닥의 화분 등)가
+            # 앞쪽에 검출되면 평균이 받침면 아래로 내려가 부호가 뒤집혔다 (카메라가 바닥 아래로 감, LIBERO-10 05).
+            z_dir = np.sign(np.dot(-self.pc_floor_mean, self.z_dir_plane)) * self.z_dir_plane
+        if self.verbose and np.dot(floor2obj_vec, z_dir) < 0:
+            log.warning("검출 앞 물체들의 평균이 받침면 아래에 있다 (배경 물체 포함). z 방향은 카메라 기준을 따른다")
         if self.verbose:
             log.info(f"Estimated z-direction computed from floor point cloud: {z_dir}")
 
@@ -964,7 +1185,11 @@ class RealWorldExtractor:
                     np.array(vertices),
                     [*wall_normal_vec, wall_d],
                 )
-                projected_polygon = create_polygon_from_vertices(projected_points_2d)
+                try:
+                    projected_polygon = create_polygon_from_vertices(projected_points_2d)
+                except AssertionError:
+                    # 점군이 거의 없는 작은 물체(내용물 조각 등)는 AABB 가 납작해 다각형이 안 된다 -> 이 벽의 후보에서 뺀다
+                    continue
                 wall_objs_info.append(
                     {
                         "name": name,
@@ -1133,11 +1358,14 @@ class RealWorldExtractor:
                 articulated_info = self.detected_objs[caption]
             elif f"{caption}s" in self.detected_objs:
                 articulated_info = self.detected_objs[f"{caption}s"]
+            elif self.phrases[i] in self.detected_objs:
+                # 재캡션(GPT)이 목록 밖 이름을 냈다 (예: 테이블로 잡힌 검출에 'table'). 원래 캡션의 관절 정보를 쓴다
+                articulated_info = self.detected_objs[self.phrases[i]]
+                log.warning(f"재캡션 '{caption}' 이 캡션 목록에 없어 원래 캡션 '{self.phrases[i]}' 의 관절 정보를 쓴다")
             else:
-                raise ValueError(
-                    "Got invalid caption! Valid options are: "
-                    f"{self.detected_objs.keys()}, got: {caption}(s)"
-                )
+                # 멈추지 않는다: 관절 정보가 없는 물체로 본다 (관절 개수 0)
+                articulated_info = None
+                log.warning(f"캡션 '{caption}' 이 목록 {list(self.detected_objs.keys())} 에 없어 관절 없는 물체로 본다")
 
             if articulated_info is not None:
                 log.info("-------------------")

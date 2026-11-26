@@ -23,7 +23,7 @@ import cv2
 from scipy.spatial.transform import Rotation
 
 # sam3d_assets.json 의 registration.method. 바뀌면 캐시된 풀도 align 부터 다시 돈다 (sam3d_asset_generation)
-ALIGN_METHOD = "yaw_render_compare+scale_xyz_depth_registration"
+ALIGN_METHOD = "yaw_render_compare+scale_xyz_depth_registration+outlier_p95"
 YAW_STEPS = 72
 MODE_SEP_DEG = 25.0
 DEPTH_CLIP = 0.02          # 깊이 차 상한 [m]
@@ -41,6 +41,10 @@ Z_SLACK = 0.02                 # 바닥 높이는 받침면 추정값 +-2cm 안�
 SCALE_LIMIT = np.log(1.5)
 SYMMETRIC_RANGE = 0.03     # 비용 곡선 (max - min) 이 이보다 작으면 yaw 무관 (회전 대칭)
 AMBIGUOUS_GAP = 0.02       # 1, 2 위 극소의 비용 차가 이보다 작으면 모호
+# 관측 점군의 외딴 점 제거: 중심(중앙값)에서 xy 거리가 95 백분위의 OUTLIER_FACTOR 배를 넘는 점을 뺀다.
+# 마스크 안에 섞인 배경 깊이 픽셀(물체 틈새로 보이는 뒤쪽) 하나가 크기 측정(최대 지름)을 망치는 것을 막는다.
+OUTLIER_PCT = 95
+OUTLIER_FACTOR = 1.5
 
 
 def _cam(info):
@@ -53,10 +57,21 @@ def _cam(info):
 def backproject(depth, info, mask):
     """마스크 픽셀 -> 월드 점 (sam3d_asset_builder.backproject 와 같은 규약)."""
     K, Rwc, p = _cam(info)
+    # 깊이 0/NaN(실측 센서의 구멍: 검은·반사·투명 표면)은 모르는 값이다. 그대로 쓰면 카메라 위치로 역투영돼
+    # 크기가 터무니없이 커진다 (KIST L515: 집게 1.1 m, 냄비 높이 0)
+    mask = np.asarray(mask, dtype=bool) & np.isfinite(depth) & (depth > 1e-3)
     v, u = np.nonzero(mask)
     z = depth[v, u]
     pc = np.stack([(u - K[0, 2]) * z / K[0, 0], -(v - K[1, 2]) * z / K[1, 1], -z], axis=1)
     return pc @ Rwc.T + p
+
+
+def drop_outliers(P, pct=OUTLIER_PCT, factor=OUTLIER_FACTOR):
+    """점군 (N,3) 에서 xy 로 외딴 점을 뺀다. 덩어리 크기는 백분위로 재므로 소수의 튀는 점에 흔들리지 않는다."""
+    if len(P) < 20:
+        return P
+    r = np.linalg.norm(P[:, :2] - np.median(P[:, :2], axis=0), axis=1)
+    return P[r <= factor * max(float(np.percentile(r, pct)), 1e-4)]
 
 
 def pose_mat(R, t):
@@ -91,6 +106,9 @@ class CropRenderer:
         self.cam_pos = pc
         self.obs_mask = mask[self.v, self.u].astype(bool)
         self.obs_depth = depth[self.v, self.u]
+        # 깊이 0/NaN 은 모르는 값 (실측 센서 구멍). 중심/깊이 비용/가림 판정에서 뺀다 (그대로 쓰면 카메라 위치로 끌려가
+        # 렌더가 카메라 쪽으로 밀려 IoU 0 이 된다: KIST L515 냄비/인덕션/집게)
+        self.obs_valid = np.isfinite(self.obs_depth) & (self.obs_depth > 1e-3)
         self.obs_rgb = rgb[self.v, self.u].astype(np.float64) / 255.0
         scene = o3d.t.geometry.RaycastingScene()
         scene.add_triangles(o3d.core.Tensor(V.astype(np.float32)), o3d.core.Tensor(F.astype(np.uint32)))
@@ -138,13 +156,14 @@ class CropRenderer:
     def score(self, r):
         """(비용, 세부). 렌더가 관측보다 뒤인데 관측 마스크 밖인 픽셀은 가림으로 보고 뺀다."""
         R, M = r["hit"], self.obs_mask
-        occluded = R & ~M & (self.obs_depth < r["depth"] - OCCLUDE_EPS)
+        occluded = R & ~M & self.obs_valid & (self.obs_depth < r["depth"] - OCCLUDE_EPS)
         Rv = R & ~occluded
         inter = Rv & M
         union = Rv | M
         iou = inter.sum() / max(union.sum(), 1)
-        if inter.sum() > 10:
-            dd = np.minimum(np.abs(r["depth"][inter] - self.obs_depth[inter]), DEPTH_CLIP) / DEPTH_CLIP
+        dmask = inter & self.obs_valid
+        if inter.sum() > 10 and dmask.sum() > 10:
+            dd = np.minimum(np.abs(r["depth"][dmask] - self.obs_depth[dmask]), DEPTH_CLIP) / DEPTH_CLIP
             dterm = float(dd.mean())
             cterm = float(np.minimum(np.abs(r["rgb"][inter] - self.obs_rgb[inter]).mean(1), 0.5).mean() / 0.5) \
                 if "rgb" in r else 0.0
@@ -194,7 +213,32 @@ def _modes(yaws, costs, sep_deg=MODE_SEP_DEG, k=4):
     return out
 
 
-def align_yaw(V, F, uvs, tex, depth, info, rgb, mask, yaw_steps=YAW_STEPS, refine_top=3, log=print):
+YAW_PCA_WIN = np.radians(15.0)
+PCA_ANISO = 2.0        # 긴 축/짧은 축 길이 비가 이보다 커야 길쭉하다고 본다
+
+
+def _pca_axis(xy):
+    """xy 점 -> (긴 축 각도, 긴/짧은 축 길이 비)"""
+    c = xy - xy.mean(0)
+    w, v = np.linalg.eigh(np.cov(c.T))
+    ang = float(np.arctan2(v[1, 1], v[0, 1]))
+    return ang, float(np.sqrt(max(w[1], 1e-12) / max(w[0], 1e-12)))
+
+
+def _pca_yaw_window(V, P):
+    """메시(로컬) 와 관측 점군(월드)의 위에서 본 긴 축이 둘 다 뚜렷하면 맞춰 주는 yaw 두 개 (180 도 차), 아니면 None"""
+    if len(P) < 30:
+        return None
+    a_obs, r_obs = _pca_axis(P[:, :2])
+    a_mesh, r_mesh = _pca_axis(V[:, :2])
+    if r_obs < PCA_ANISO or r_mesh < PCA_ANISO:
+        return None
+    b = a_obs - a_mesh
+    return [b, b + np.pi]
+
+
+def align_yaw(V, F, uvs, tex, depth, info, rgb, mask, yaw_steps=YAW_STEPS, refine_top=3, log=print,
+              yaw_window=None, support_z_override=None):
     """메시(로컬: xy 중심, 바닥 z=0, 실치수)의 yaw 와 바닥 중심 xy 를 입력 관측에 맞춘다.
 
     Args:
@@ -204,6 +248,8 @@ def align_yaw(V, F, uvs, tex, depth, info, rgb, mask, yaw_steps=YAW_STEPS, refin
     Returns:
         dict: yaw, t (바닥 중심 월드 위치), cost, terms, curve(yaw 별 비용), candidates(상위 극소),
               symmetric, ambiguous, support_z
+        yaw_window (None or (center, half) rad): 주면 yaw 를 이 범위에서만 찾는다 (실루엣이 90 도마다 같은
+            상자형 물체에서 메시 앞면이 카메라를 보도록. task_twin 이 준다). 없으면 전 범위 (기존 동작)
     """
     from scipy.optimize import minimize
 
@@ -211,8 +257,11 @@ def align_yaw(V, F, uvs, tex, depth, info, rgb, mask, yaw_steps=YAW_STEPS, refin
     k3 = np.ones((3, 3), np.uint8)
     inner = cv2.erode(m, k3, iterations=2).astype(bool)
     ring = (cv2.dilate(m, k3, iterations=8) - cv2.dilate(m, k3, iterations=3)).astype(bool)
-    P = backproject(depth, info, inner if inner.sum() > 30 else m.astype(bool))
-    support_z = float(np.median(backproject(depth, info, ring)[:, 2]))
+    P = drop_outliers(backproject(depth, info, inner if inner.sum() > 30 else m.astype(bool)))
+    # A nearby wall can dominate the ring around a tall fixture. A measured
+    # tabletop height may be supplied explicitly for that asset.
+    support_z = (float(support_z_override) if support_z_override is not None
+                 else float(np.median(backproject(depth, info, ring)[:, 2])))
 
     rd = CropRenderer(V, F, uvs, tex, depth, info, rgb, m.astype(bool))
     rd.support_z = support_z
@@ -220,10 +269,24 @@ def align_yaw(V, F, uvs, tex, depth, info, rgb, mask, yaw_steps=YAW_STEPS, refin
     rd.obs_P_full = P                       # 마스크 안쪽(경계 2px 제외) depth 점군, 크기 정합에 쓴다
     # 관측 중심은 렌더와 같은 크롭/마스크 픽셀에서 잰다
     obs_pts = rd.cam_pos + rd.dw * (rd.obs_depth / rd.fwd_len)[:, None]
-    rd.obs_points_mean = obs_pts[rd.obs_mask].mean(0) if rd.obs_mask.sum() else P.mean(0)
+    ov = rd.obs_mask & rd.obs_valid
+    rd.obs_points_mean = obs_pts[ov].mean(0) if ov.sum() > 10 else P.mean(0)
 
     t0 = np.array([P[:, 0].mean(), P[:, 1].mean(), support_z])
     yaws = np.linspace(-np.pi, np.pi, yaw_steps, endpoint=False)
+    # 길쭉한 물체(집게, 정수기): 실루엣 IoU 는 방향이 조금 틀어져도 거의 같아서 yaw 가 엉뚱하게 뽑힌다.
+    # 위에서 본 관측 점군과 메시의 긴 축(PCA)이 둘 다 뚜렷하면, 두 긴 축이 맞는 yaw 근처(+-YAW_PCA_WIN)와
+    # 그 반대(180 도)만 찾고 앞뒤는 렌더 비교로 고른다
+    pca = None if yaw_window is not None else _pca_yaw_window(V, P)
+    if yaw_window is not None:
+        c, h = yaw_window
+        yaws = (c + np.linspace(-h, h, max(3, int(round(yaw_steps * h / np.pi)) | 1)) + np.pi) % (2 * np.pi) - np.pi
+        log(f"[align] yaw 후보를 {np.degrees(c):+.0f} deg +-{np.degrees(h):.0f} 로 제한")
+    if pca is not None:
+        yaws = np.concatenate([b + np.linspace(-YAW_PCA_WIN, YAW_PCA_WIN, 13) for b in pca])
+        yaws = (yaws + np.pi) % (2 * np.pi) - np.pi
+        log(f"[align] 긴 축 방향으로 yaw 후보 제한: {[round(float(np.degrees(b)), 1) for b in pca]} deg +-"
+            f"{np.degrees(YAW_PCA_WIN):.0f}")
     curve, ts, terms = [], [], []
     for yaw in yaws:
         t = rd.center_xy(yaw, t0)
@@ -271,7 +334,7 @@ def _pc_terms(rd, r):
     마스크 밖)은 뺀다. 관측에 없는 곳으로 튀어나온 메시(너무 큼)와 관측을 못 덮는 메시(너무 작음)를 둘 다 잡는다.
     """
     from scipy.spatial import cKDTree
-    occluded = r["hit"] & ~rd.obs_mask & (rd.obs_depth < r["depth"] - OCCLUDE_EPS)
+    occluded = r["hit"] & ~rd.obs_mask & rd.obs_valid & (rd.obs_depth < r["depth"] - OCCLUDE_EPS)
     Q = r["points"][r["hit"] & ~occluded]
     if len(Q) < 20:
         return 1.0, 1.0
@@ -279,8 +342,9 @@ def _pc_terms(rd, r):
         Q = Q[np.random.default_rng(0).choice(len(Q), PC_SAMPLES, replace=False)]
     d_pq = cKDTree(Q).query(rd.obs_P)[0]
     d_qp = rd.obs_tree.query(Q)[0]
-    return (float(np.minimum(d_pq, PC_CLIP).mean() / PC_CLIP),
-            float(np.minimum(d_qp, PC_CLIP).mean() / PC_CLIP))
+    clip = getattr(rd, "pc_clip", PC_CLIP)
+    return (float(np.minimum(d_pq, clip).mean() / clip),
+            float(np.minimum(d_qp, clip).mean() / clip))
 
 
 def refine_scale_depth(rd, yaw, t, native_log=None, w_aspect=W_ASPECT):
@@ -331,7 +395,8 @@ def refine_scale_depth(rd, yaw, t, native_log=None, w_aspect=W_ASPECT):
             "pc": list(pc), "render_cost": c, "terms": tm}
 
 
-def align_pose_scale(V, F, uvs, tex, depth, info, rgb, mask, native_log=None, n_scale_cands=2, log=print):
+def align_pose_scale(V, F, uvs, tex, depth, info, rgb, mask, native_log=None, n_scale_cands=2, log=print,
+                     yaw_window=None, pc_clip_rel=None, support_z_override=None):
     """yaw 를 먼저 찾고(align_yaw: 렌더 비교), 상위 후보에서 yaw + 축별 배율 + 위치를 depth 점군 3D 정합으로 맞춘다.
 
     회전 대칭(symmetric) 물체는 yaw 가 무의미하므로 최선 후보 하나만 푼다.
@@ -340,12 +405,18 @@ def align_pose_scale(V, F, uvs, tex, depth, info, rgb, mask, native_log=None, n_
         align_yaw 의 dict + scale(3,), scale_candidates, bottom_offset. yaw/t/cost/terms 는 크기 정합 결과로 바뀐다.
     """
     from scipy.spatial import cKDTree
-    reg = align_yaw(V, F, uvs, tex, depth, info, rgb, mask, log=log)
+    reg = align_yaw(V, F, uvs, tex, depth, info, rgb, mask, log=log, yaw_window=yaw_window,
+                    support_z_override=support_z_override)
     rd = reg["_renderer"]
     P = rd.obs_P_full
     if len(P) > PC_SAMPLES:
         P = P[np.random.default_rng(0).choice(len(P), PC_SAMPLES, replace=False)]
     rd.obs_P, rd.obs_tree = P, cKDTree(P)
+    if pc_clip_rel:
+        # 큰 물체는 생성 메시와 실물의 형태 차이가 1.5 cm 를 넘는 곳이 대부분이라 고정 PC_CLIP 이면 거리항이 포화돼
+        # 크기 정합이 안 된다 (커피 머신: 높이를 0.88 배로 줄임). 관측 점군 대각선에 비례한 clip 을 쓴다 (선택)
+        rd.pc_clip = max(PC_CLIP, pc_clip_rel * float(np.linalg.norm(np.ptp(rd.obs_P_full, axis=0))))
+        log(f"    pc clip {rd.pc_clip * 100:.1f} cm (관측 대각선의 {pc_clip_rel:.0%})")
     cands = reg["candidates"][:1 if reg["symmetric"] else n_scale_cands]
     sc = [refine_scale_depth(rd, c["yaw"], np.array(c["t"]), native_log=native_log) for c in cands]
     sc.sort(key=lambda d: d["cost"])
@@ -379,7 +450,7 @@ def render_overlay(rd, yaw, t, size=240, scale=None):
     h, w = rd.shape
     shade = 0.45 + 0.55 * r["shade"]
     ren = np.where(r["hit"][:, None], r["rgb"] * shade[:, None], 0.0)
-    occluded = r["hit"] & ~rd.obs_mask & (rd.obs_depth < r["depth"] - OCCLUDE_EPS)
+    occluded = r["hit"] & ~rd.obs_mask & rd.obs_valid & (rd.obs_depth < r["depth"] - OCCLUDE_EPS)
     ren[occluded] *= 0.35
     obs = rd.obs_rgb
     a = (obs.reshape(h, w, 3) * 255).astype(np.uint8)

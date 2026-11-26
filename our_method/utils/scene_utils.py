@@ -38,6 +38,16 @@ def take_photo(n_render_steps=5):
     rgb = og.sim.viewer_camera.get_obs()[0]["rgb"][:, :, :3].cpu().detach().numpy()
     return rgb
 
+def set_viewer_intrinsics(K, width, height):
+    """viewer camera 의 해상도와 화각을 입력 카메라 K 에 맞춘다 (fx 기준, 주점은 이미지 중앙으로 가정).
+    설정하지 않으면 OmniGibson 기본 화각이라 렌더가 입력 사진과 겹치지 않는다."""
+    cam = og.sim.viewer_camera
+    cam.image_width = int(width)
+    cam.image_height = int(height)
+    K = np.asarray(K, dtype=np.float64)
+    cam.horizontal_aperture = float(cam.focal_length) * float(width) / float(K[0, 0])
+
+
 def compute_relative_cam_pose_from(z_dir, origin_pos, init_quat=None):
     """
     Computes from z_dir origin_pos -> equivalent camera pose in OG world coordinates, assuming @z_dir, @origin_pos

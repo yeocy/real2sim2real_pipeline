@@ -251,7 +251,8 @@ def use_pool_usd(pool_root=DEFAULT_POOL_ROOT, verbose=True):
     """DatasetObject.get_usd_path 가 <pool_root>/og_dataset 를 먼저 찾게 한다. 다시 부르면 풀만 바꾼다."""
     from omnigibson.objects.dataset_object import DatasetObject
 
-    usd_root = os.path.join(pool_root, POOL_USD_SUBDIR, "objects")
+    # 절대경로로 쓴다: 상대경로 USD 를 열면 그 안의 텍스처 상대경로(./textures/...)를 못 찾아 물체가 검게 렌더된다
+    usd_root = os.path.abspath(os.path.join(pool_root, POOL_USD_SUBDIR, "objects"))
     if not os.path.isdir(usd_root):
         raise FileNotFoundError(f"풀에 USD 폴더가 없다: {usd_root}")
     current = DatasetObject.__dict__["get_usd_path"].__func__

@@ -39,6 +39,7 @@ PHYSICS_SETTLE_DEFAULTS = {
     "xy_tol_m": 0.02,             # 안착 전후 xy 이동 허용치
     "yaw_tol_deg": 5.0,           # 안착 전후 yaw 변화 허용치
     "revert_xy_yaw": True,        # 허용치를 넘으면 xy·자세는 안착 전으로, 높이만 안착 결과로
+    "revert_tipped_pose": False,  # optional: preserve image-aligned full pose when generated geometry tips
     "stable_xy_m": 0.01,          # 안정성 검사 중 허용 이동량
     "stable_z_m": 0.005,
     "stable_yaw_deg": 3.0,
@@ -112,7 +113,13 @@ def load_scene(scene_info, mode, fixed_categories):
     mode="static": 전부 visual_only + fixed_base (AABB 측정용, 아무것도 움직이지 않는다)
     mode="dynamic": 충돌을 켜고 fixed_categories / 벽 부착 물체만 fixed_base
     """
+    if scene_info.get("asset_pool_root"):
+        from our_method.utils.asset_pool import use_pool_usd
+        use_pool_usd(scene_info["asset_pool_root"])
     scene = create_scene(floor=True)
+    if scene_info.get("background_mesh_dir"):
+        from our_method.utils.scene_background import load_scene_background
+        load_scene_background(scene_info)
     cam_pose = scene_info["cam_pose"]
     og.sim.viewer_camera.set_position_orientation(th.tensor(cam_pose[0], dtype=th.float),
                                                   th.tensor(cam_pose[1], dtype=th.float))
@@ -272,6 +279,7 @@ def settle_scene(scene, scene_info, cfg):
         r["total"] = total
         final_pos, final_quat = post[n]
         r["reverted_xy_yaw"] = False
+        r["reverted_full_pose"] = False
         if total["dxy"] > cfg["xy_tol_m"] or total["dyaw_deg"] > cfg["yaw_tol_deg"]:
             msg = (f"{n}: 안착 중 xy {total['dxy'] * 100:.1f}cm, yaw {total['dyaw_deg']:.1f}° 움직임 "
                    f"(z {total['dz'] * 1000:+.1f}mm, tilt {total['dtilt_deg']:.1f}°)")
@@ -284,8 +292,20 @@ def settle_scene(scene, scene_info, cfg):
             log.warning(f"[physics_settle] {msg}")
         if total["dtilt_deg"] > cfg["tilt_warn_deg"]:
             msg = f"{n}: 안착 중 {total['dtilt_deg']:.0f}° 기울어짐 (넘어지거나 세워졌을 수 있음)"
+            if cfg.get("revert_tipped_pose", False) and not is_inside(info):
+                final_pos, final_quat = pre[n]
+                r["reverted_full_pose"] = True
+                msg += " -> 이미지 정합 자세·높이 보존 (복원 자세의 물리 안정성은 검증되지 않음)"
             report["warnings"].append(msg)
             log.warning(f"[physics_settle] {msg}")
+        r["final_pose_physics_validated"] = not r["reverted_full_pose"]
+        if r["reverted_full_pose"]:
+            info["pose_preservation"] = {
+                "method": "image_alignment_after_generated_geometry_tipped",
+                "physics_stability_validated": False,
+            }
+        elif info.get("pose_preservation", {}).get("method") == "image_alignment_after_generated_geometry_tipped":
+            info.pop("pose_preservation")
         if not r["stable"]:
             msg = (f"{n}: 안정성 검사 {cfg['check_steps']} 스텝 동안 xy {r['check']['dxy'] * 100:.1f}cm, "
                    f"z {r['check']['dz'] * 1000:+.1f}mm, yaw {r['check']['dyaw_deg']:.1f}° 움직임")
@@ -295,7 +315,7 @@ def settle_scene(scene, scene_info, cfg):
 
     # 되돌린 물체가 있으면 렌더링용 씬에도 반영 (스텝하지 않는다)
     for n in names:
-        if report["objects"][n]["reverted_xy_yaw"]:
+        if report["objects"][n]["reverted_xy_yaw"] or report["objects"][n]["reverted_full_pose"]:
             pos, quat = world_pose(scene_info["objects"][n], cam_pose)
             o = scene.object_registry("name", n)
             o.set_position_orientation(th.tensor(pos, dtype=th.float), th.tensor(quat, dtype=th.float))
@@ -312,6 +332,13 @@ def settle_scene(scene, scene_info, cfg):
                  f"settle dxy {r['total']['dxy'] * 1000:5.1f}mm dz {r['total']['dz'] * 1000:+6.1f}mm "
                  f"dyaw {r['total']['dyaw_deg']:4.1f}°  stable={r['stable']}"
                  + ("  (xy·yaw 되돌림)" if r["reverted_xy_yaw"] else ""))
+    if any(r["reverted_full_pose"] for r in report["objects"].values()):
+        # Preview capture advances simulation too. A restored, unsupported pose
+        # would otherwise immediately tip again during overlay optimization/video.
+        # Preserve image-aligned transforms for rendering, without claiming that
+        # the inferred geometry passed gravity validation.
+        scene = load_scene(scene_info, "static", fixed_cats)
+        report["render_scene_mode"] = "static_after_pose_preservation"
     return scene, to_builtin(report)
 
 

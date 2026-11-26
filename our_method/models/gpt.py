@@ -16,14 +16,25 @@ class GPT:
         "4v": "gpt-4-vision-preview",
         "4o": "gpt-4o",
         "4o-mini": "gpt-4o-mini",
-        "5.1": "gpt-5.1"
+        "5.1": "gpt-5.1",
+        "6-luna": "gpt-6-luna",
+    }
+    # 모델이 받지 않는 payload 키 (__call__ 이 호출 직전에 뺀다)
+    UNSUPPORTED_PARAMS = {
+        "gpt-6-luna": ("temperature",),
+    }
+    # reasoning 모델은 출력 한도를 생각(reasoning) 토큰과 나눠 쓴다. payload 의 max_output_tokens 는
+    # 본문 기준(16~2048)이라 그대로 두면 생각하다가 한도를 다 써서 본문이 비어 온다
+    # (incomplete_details.reason == "max_output_tokens"). 모델별로 이만큼 더해 준다.
+    REASONING_BUDGET = {
+        "gpt-6-luna": 4000,
     }
     def __init__(
             self,
             api_key,
             version="4o",
             token_print=False,
-            max_retries=3,
+            max_retries=6,
             log_dir_tail="",
     ):
         """
@@ -57,6 +68,8 @@ class GPT:
         # 모델별 비용 (per 1M tokens) - 2025년 11월 기준
         # Source: https://platform.openai.com/docs/pricing
         cost_per_model = {
+            # GPT-6 series
+            "gpt-6-luna": {"input": 0.10, "cached": 0.01, "output": 0.50},
             # GPT-5 series
             "gpt-5.1": {"input": 1.25, "cached": 0.125, "output": 10.00},
             "gpt-5": {"input": 1.25, "cached": 0.125, "output": 10.00},
@@ -157,15 +170,32 @@ class GPT:
                 if verbose:
                     log.info(f"Querying GPT-{self.version} API...")
 
+                # reasoning 모델(gpt-6-luna)은 temperature 를 받지 않는다 (400 Unsupported parameter).
+                # payload 를 쓰는 곳이 30 군데라 여기서 한 번만 걸러낸다.
+                model = payload.get("model", "")
+                call = {k: v for k, v in payload.items()
+                        if not (k in self.UNSUPPORTED_PARAMS.get(model, ()))}
+                budget = self.REASONING_BUDGET.get(model)
+                if budget and call.get("max_output_tokens"):
+                    call["max_output_tokens"] += budget
+
                 # Use Responses API
-                response = self.client.responses.create(**payload)
+                response = self.client.responses.create(**call)
 
                 # Extract output text from the response
                 if not response.output or len(response.output) == 0:
                     raise ValueError(f"Got error while querying GPT-{self.version} API! Response:\n\n{response}")
                 
-                output_text = response.output[0].content[0].text
-                
+                # reasoning 모델(gpt-6-luna)은 output 에 reasoning 블록을 먼저 넣는다 (내용 없음).
+                # output[0] 을 본문으로 보면 IndexError 가 나므로 type == "message" 인 항목에서 텍스트를 모은다.
+                output_text = getattr(response, "output_text", None)
+                if not output_text:
+                    parts = [c.text for o in response.output if getattr(o, "type", None) == "message"
+                             for c in (o.content or []) if getattr(c, "type", "") == "output_text"]
+                    output_text = "".join(parts)
+                if not output_text:
+                    raise ValueError(f"Got empty text from GPT-{self.version}! Response:\n\n{response}")
+
                 # Log query contents
                 log_path = self.log_query_contents(
                     request_msg=payload, 
@@ -203,8 +233,9 @@ class GPT:
                 attempts += 1
                 log.error(f"Error querying GPT-{self.version} API: {e}")
                 if attempts < self.max_retries:
-                    log.warning("Retrying in 5 seconds...")
-                    time.sleep(5)
+                    # 서버 오류(500)가 몰릴 때가 있어 간격을 늘려 가며 재시도한다
+                    log.warning(f"Retrying in {5 * attempts} seconds...")
+                    time.sleep(5 * attempts)
                 else:
                     log.error(f"Failed to query GPT-{self.version} API after {self.max_retries} attempts.")
                     return None
@@ -457,7 +488,7 @@ class GPT:
             "max_output_tokens": 16
         }
 
-    def payload_filter_scene_objects(self, annotated_img_path, objects, goal_task=None):
+    def payload_filter_scene_objects(self, annotated_img_path, objects, goal_task=None, include_other_surfaces=False):
         """
         검출된 물체마다 트윈 씬에 넣을지(keep) 뺄지(discard) 판단한다 (Responses API).
 
@@ -470,6 +501,8 @@ class GPT:
             annotated_img_path (str): 입력 사진에 물체 이름 박스를 그린 이미지
             objects (list of dict): name, phrase, crop_path, (선택) match_category, match_model, snapshot_path
             goal_task (None or str): 태스크 문장. 여기서 언급된 물체는 항상 keep
+            include_other_surfaces (bool): true 면 작업면 말고 주변의 다른 테이블/카운터 위 물체도 keep (K3).
+                false(기본)면 그런 물체는 D1 (작업 공간 밖 배경)
 
         Returns:
             dict: Prompt payload for client.responses.create(**payload)
@@ -482,27 +515,47 @@ class GPT:
         )
         rules = (
             "### Decision rules (apply in order) ###\n"
+            "Reconstruct every object on the work surface: the objects needed for the task and all the other "
+            "objects on it (distractors). Leave out only the work surface itself, background, room structure, and "
+            "duplicate detections.\n"
             "KEEP:\n"
-            "K1. The object is mentioned in the task instruction, or is the same kind of object as one mentioned.\n"
-            "K2. The object rests on the main work surface the robot manipulates on (table, counter, desk), "
-            "including fixtures standing on it (microwave, cabinet, stove, basket, rack, caddy).\n"
-            "DISCARD:\n"
+            "K1. The object is needed to perform the task: an object the instruction tells the robot to move or use, "
+            "or a target / receptacle / reference the instruction names (e.g. the basket in 'put X in the basket', "
+            "the plate in 'to the right of the plate', the stove in 'put X on the stove'). If the instruction refers "
+            "to several objects of the same kind (e.g. 'both plates'), keep all of them.\n"
+            "K2. Any other object resting on the work surface (or on an object on it), even though the instruction "
+            "does not mention it: distractor objects. They shape what the robot sees, may be touched, or have to be "
+            "avoided, so they are part of the twin. Judge from the scene image whether it is on the work surface, "
+            "not from its category. When unsure whether an object is on the work surface, keep it.\n"
+            + ("K3. Any object resting on ANOTHER table, counter or shelf top that is visible in the scene (for example "
+               "a side counter or a counter behind the work surface): keep it too, the twin includes those surfaces' "
+               "objects (but not the table, counter or shelf furniture itself). Objects on the floor, under a table, or cables hanging below a table top are not on a "
+               "surface: discard them (D1).\n" if include_other_surfaces else "")
+            + "DISCARD:\n"
             "D0. The work surface furniture itself (the table, counter or desk the objects rest on, or its top). "
             "Its top surface is already used as the ground plane of the twin scene, so it must not be created.\n"
-            "D1. Background object outside the workspace: behind or beyond the work surface, hanging on or mounted to "
-            "a wall (television, monitor, picture, wall shelf, clock), or standing on a different piece of furniture "
-            "in the background.\n"
+            + ("D1. Background object outside the workspace: hanging on or mounted to a wall (television, monitor, "
+               "picture, wall shelf, clock), lying on the floor or under a table, or far away in the room.\n"
+               if include_other_surfaces else
+               "D1. Background object outside the workspace: behind or beyond the work surface, hanging on or mounted to "
+               "a wall (television, monitor, picture, wall shelf, clock), or standing on a different piece of furniture "
+               "in the background.\n") +
             "D2. Room structure: wall, floor, ceiling, door, window, backsplash, curtain.\n"
             "D3. Duplicate or fragment: the box covers only part of an object that another detection already covers. "
             "Keep the more complete one (if it is kept at all) and discard the fragment.\n"
             "D4. (Only when a matched asset is shown) The matched asset is clearly a different kind of object than the "
             "detection (for example a television matched to a table) and the object is not required by K1. Placing it "
             "would create a wrong object.\n"
-            "If none of the rules clearly applies and the object rests on the work surface, KEEP it.\n\n"
+            "If you are not sure whether a discard rule (D0-D4) applies, keep the object. Discard only when the rule "
+            "clearly applies.\n"
+            "Captions come from an automatic detector and can be wrong (an object may be given the name of "
+            "something else). Decide from what the crop and the scene image actually show, not from the caption. "
+            "In particular, apply K1 when the object looks like a task object even if its caption is different, "
+            "and do not keep an object only because its caption sounds like a task object.\n\n"
             "### Output format ###\n"
             "Return only JSON, no markdown:\n"
             '{"objects": [{"name": "<detection name>", "decision": "keep" or "discard", '
-            '"rule": "<K1|K2|D0|D1|D2|D3|D4>", "reason": "<short reason>"}, ...]}\n'
+            '"rule": "<K1|K2|K3|D0|D1|D2|D3|D4>", "reason": "<short reason>"}, ...]}\n'
             "Every detection name must appear exactly once."
         )
         content = [
@@ -538,6 +591,57 @@ class GPT:
             "input": [{"role": "user", "content": content}],
             "temperature": 0,
             "max_output_tokens": 2048,
+        }
+
+    def payload_find_missed_objects(self, annotated_img_path, raw_img_path):
+        """
+        Step 1 검출에서 빠진 물체를 찾는다 (Responses API).
+
+        GroundingDINO 는 캡션이 일반적이거나(예: 'cardboard box') 물체가 작으면 그 캡션을 큰 영역(테이블 등)에
+        붙이고 정작 물체에는 박스를 내지 않는다. 검출 박스를 그린 이미지와 원본을 보여 주고, 박스가 없는 물체를
+        캡션 + 대략의 박스로 받는다.
+
+        Args:
+            annotated_img_path (str): 현재 검출 박스와 이름을 그린 이미지
+            raw_img_path (str): 원본 입력 이미지
+
+        Returns:
+            dict: Prompt payload for client.responses.create(**payload)
+        """
+        instructions = (
+            "You are an expert in object detection for reconstructing manipulation scenes as digital twins."
+        )
+        text = (
+            "### Task ###\n"
+            "The first image is the input scene. The second image is the same scene with the current object "
+            "detections drawn as labeled boxes. Find every distinct physical object that is NOT detected yet: "
+            "objects on the work surface (table, counter, desk) or on other objects, including small ones "
+            "(small boxes, packages, cans, utensils).\n"
+            "An object counts as detected only if a box tightly covers that object itself. A box that covers a "
+            "large region such as the whole table or a big part of the image does not detect the small objects "
+            "inside it, even if its label sounds like one of them.\n"
+            "Do not list: the work surface itself, walls, floor, background furniture, or parts of an object that "
+            "is already detected.\n\n"
+            "### Output format ###\n"
+            "Return only JSON, no markdown:\n"
+            '{"missed": [{"caption": "<short specific noun phrase, e.g. cream cheese box>", '
+            '"box": [x0, y0, x1, y1]}, ...]}\n'
+            "box is the tight box of the object in the first image, in integer coordinates normalized to 0-1000 "
+            "(x to the right, y down). Return {\"missed\": []} if nothing is missing."
+        )
+        content = [
+            {"type": "input_text", "text": text},
+            {"type": "input_image", "image_url": f"data:image/png;base64,{self.encode_image(raw_img_path)}",
+             "detail": "high"},
+            {"type": "input_image", "image_url": f"data:image/png;base64,{self.encode_image(annotated_img_path)}",
+             "detail": "high"},
+        ]
+        return {
+            "model": self.VERSIONS[self.version],
+            "instructions": instructions,
+            "input": [{"role": "user", "content": content}],
+            "temperature": 0,
+            "max_output_tokens": 1024,
         }
 
     def payload_select_object_from_list(self, img_path, obj_list, bbox_img_path, nonproject_obj_img_path):

@@ -22,6 +22,14 @@ from our_method.pipeline.task_object_retrieval import TaskObjectRetrieval
 from our_method.pipeline.task_scene_generation import TaskSceneGenerator
 import omnigibson as og
 
+
+def _drop_members(config, save_dir):
+    """같은 조각 그룹에서 대표가 아닌 조각 검출 (풀의 drop_groups.json, sam3d_asset_generation.py)"""
+    p = os.path.join(sam3d_pool_root(config, save_dir), "drop_groups.json")
+    if not os.path.exists(p):
+        return []
+    return [m for g in json.load(open(p)) for m in g["members"] if m != g["rep"]]
+
 class GAIA:
     """
     End-to-end pipeline for running GAIA
@@ -169,6 +177,9 @@ class GAIA:
             # Override camera_intrinsics_matrix if provided
             if camera_intrinsics_matrix is not None:
                 step_1_call_args["camera_intrinsics_matrix"] = camera_intrinsics_matrix
+            # 카메라 extrinsic(camera_info.json)이 있으면 Step 1 이 위쪽 방향을 depth 추정 대신 그것으로 정한다
+            if camera_info is not None:
+                step_1_call_args["camera_info"] = camera_info
             
             success, step_1_output_path = step_1(**step_1_call_args)
             if not success:
@@ -183,15 +194,30 @@ class GAIA:
                 gpt=self.gpt,
                 verbose=config["pipeline"]["verbose"],
             )
+            step_2_call = dict(config["pipeline"]["DigitalCousinMatcher"]["call"])
+            if sam3d_enabled(config):
+                # Step 1.5 필터가 discard 한 물체는 풀에 에셋이 없으므로 매칭하지 않는다
+                f15 = os.path.join(save_dir, "step_1_5_output", "object_filter.json")
+                if os.path.exists(f15):
+                    step_2_call["skip_objs"] = json.load(open(f15))["discard"]
+                # 같은 조각 그룹에서 대표가 아닌 조각은 에셋이 없다 (Step 3 이 대표를 개수만큼 떨어뜨린다)
+                manual = [n for n in (config["pipeline"]["RealSceneGenerator"]["call"].get("discard_objs") or "")
+                          .split(",") if n]
+                step_2_call["skip_objs"] = sorted(set(step_2_call.get("skip_objs") or []) |
+                                                  set(_drop_members(config, save_dir)) | set(manual))
             success, step_2_output_path = step_2(
                 step_1_output_path=step_1_output_path,
-                **config["pipeline"]["DigitalCousinMatcher"]["call"],
+                **step_2_call,
             )
             if not success:
                 raise ValueError("Failed GAIA Step 2!")
 
         # Step 3: Simulated Scene Generation
         if run_step_3:
+            if sam3d_enabled(config):
+                # Step-3-only resumes still need the generated USD paths and poses.
+                from our_method.utils.asset_pool import use_pool_usd
+                use_pool_usd(sam3d_pool_root(config, save_dir))
             # Step 2.5: 배치하지 않을 검출(배경, 중복, 엉뚱한 매칭)을 GPT 로 고른다 (scene_object_filter.py).
             # config 의 pipeline.SceneObjectFilter.call.enabled 가 true 일 때만. 수동 discard_objs 와 합친다.
             filter_call = config["pipeline"].get("SceneObjectFilter", {}).get("call", {})
@@ -199,7 +225,10 @@ class GAIA:
                 # Step 1.5 필터 결과를 그대로 쓴다 (discard 된 물체는 풀에 에셋이 없다)
                 f15 = os.path.join(save_dir, "step_1_5_output", "object_filter.json")
                 auto_discard = json.load(open(f15))["discard"] if os.path.exists(f15) else []
+                auto_discard = list(set(auto_discard) | set(_drop_members(config, save_dir)))
                 step_3_call = config["pipeline"]["RealSceneGenerator"]["call"]
+                from our_method.utils.drop_pieces import load_groups
+                step_3_call["drop_groups"] = load_groups(sam3d_pool_root(config, save_dir))
                 manual = [n for n in (step_3_call.get("discard_objs") or "").split(",") if n]
                 merged = sorted(set(manual) | set(auto_discard))
                 step_3_call["discard_objs"] = ",".join(merged) if merged else None
@@ -211,6 +240,7 @@ class GAIA:
                     goal_task=goal_task,
                     save_dir=save_dir,
                     use_cache=filter_call.get("use_cache", True),
+                    include_other_surfaces=filter_call.get("include_other_surfaces", False),
                 )
                 step_3_call = config["pipeline"]["RealSceneGenerator"]["call"]
                 manual = [n for n in (step_3_call.get("discard_objs") or "").split(",") if n]

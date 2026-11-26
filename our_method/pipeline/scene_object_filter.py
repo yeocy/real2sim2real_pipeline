@@ -28,6 +28,13 @@ import cv2
 from loguru import logger as log
 
 
+# 필터 규칙(GPT.payload_filter_scene_objects)의 버전. 규칙이 바뀌면 올려서 캐시된 판단을 다시 받는다.
+#   v2 (2026-10-11): 태스크 수행에 필요한 물체(K1)만 남기고 나머지(D5: 작업면 위 방해물 포함)는 뺀다.
+#   v3 (2026-10-11): K1 + 그 바로 주변/로봇 팔 경로의 물체(K2, GPT 가 이미지로 판단)를 남긴다.
+#   v4 (2026-10-11): K1 + 작업면 위의 다른 물체 전부(K2: distractor 포함)를 남긴다. 빼는 것은 테이블, 배경, 방 구조, 중복뿐.
+FILTER_VERSION = "v4_task_and_distractors"
+
+
 class SceneObjectFilter:
     def __init__(self, gpt, verbose=True):
         self.gpt = gpt
@@ -63,7 +70,7 @@ class SceneObjectFilter:
         return [rows[n] for n in names]
 
     def __call__(self, step_1_output_path, step_2_output_path=None, goal_task=None, save_dir=None,
-                 enabled=True, use_cache=True, out_subdir=None):
+                 enabled=True, use_cache=True, out_subdir=None, include_other_surfaces=False):
         """
         Args:
             step_2_output_path (None or str): 주면 매칭된 에셋도 GPT 에게 보여준다 (Step 2 뒤에서 쓸 때)
@@ -85,7 +92,9 @@ class SceneObjectFilter:
         names = [n for n in det["names"] if step_2 is None or n in step_2]
         if use_cache and os.path.exists(out_path):
             cached = json.load(open(out_path))
-            if sorted(cached.get("names", [])) == sorted(names) and cached.get("goal_task") == goal_task:
+            if (sorted(cached.get("names", [])) == sorted(names) and cached.get("goal_task") == goal_task
+                    and cached.get("filter_version") == FILTER_VERSION
+                    and cached.get("include_other_surfaces", False) == include_other_surfaces):
                 log.info(f"[SceneObjectFilter] 이전 결과 사용: {out_path}")
                 return cached["discard"]
 
@@ -104,12 +113,15 @@ class SceneObjectFilter:
                          snapshot_path=top.get("snapshot"))
             objects.append(o)
 
-        text = self.gpt(self.gpt.payload_filter_scene_objects(annotated, objects, goal_task),
+        text = self.gpt(self.gpt.payload_filter_scene_objects(annotated, objects, goal_task,
+                                                              include_other_surfaces=include_other_surfaces),
                         verbose=self.verbose)
         rows = self._parse(text, names)
         discard = [r["name"] for r in rows if r.get("decision") == "discard"]
 
-        json.dump({"goal_task": goal_task, "names": names, "decisions": rows, "discard": discard,
+        json.dump({"filter_version": FILTER_VERSION, "include_other_surfaces": include_other_surfaces,
+                   "goal_task": goal_task, "names": names,
+                   "decisions": rows, "discard": discard,
                    "keep": [n for n in names if n not in discard], "annotated_image": annotated},
                   open(out_path, "w"), indent=2)
         for r in rows:

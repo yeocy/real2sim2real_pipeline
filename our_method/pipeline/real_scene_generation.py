@@ -21,11 +21,13 @@ from omnigibson.object_states import ToggledOn
 # Local / Project Utilities
 from our_method.utils.processing_utils import prepare_output_dir, NumpyTorchEncoder, unprocess_depth_linear, compute_point_cloud_from_depth, \
     get_reproject_offset, resize_image
-from our_method.utils.scene_utils import create_scene, take_photo, compute_relative_cam_pose_from, align_model_pose, compute_object_z_offset, \
+from our_method.utils.scene_utils import create_scene, take_photo, set_viewer_intrinsics, compute_relative_cam_pose_from, align_model_pose, compute_object_z_offset, \
     compute_obj_bbox_info, align_obj_with_wall, get_vis_cam_trajectory
-from our_method.utils.physics_settle import resolve_cfg as resolve_physics_settle_cfg, settle_scene
+from our_method.utils.physics_settle import resolve_cfg as resolve_physics_settle_cfg, settle_scene, \
+    tf_from_cam as settle_tf_from_cam
+from our_method.utils.overlay_refine import resolve_cfg as resolve_overlay_refine_cfg, refine_scene
 import our_method.utils.transform_utils as T
-from our_method.utils.asset_pool import sam3d_pose
+from our_method.utils.asset_pool import sam3d_pose, is_scale_baked
 
 
 class RealSceneGenerator:
@@ -147,6 +149,8 @@ class RealSceneGenerator:
             yaw_offset_deg=None,
             support_yaw_align=None,
             physics_settle=None,
+            overlay_refine=None,
+            drop_groups=None,
     ):
         """
         Runs the simulated scene generator. This does the following steps for all detected objects from Step and all
@@ -156,6 +160,8 @@ class RealSceneGenerator:
         # Store all input parameters as instance variables
         self.step_1_output_path = step_1_output_path
         self.step_2_output_path = step_2_output_path
+        # 같은 조각 그룹: 대표 에셋을 개수만큼 그릇에 떨어뜨린다 (drop_pieces.py). gaia.py 가 풀의 drop_groups.json 을 넣는다
+        self.drop_groups = drop_groups or []
         self.camera_info = camera_info
         self.n_scenes = n_scenes
         self.sampling_method = sampling_method
@@ -185,6 +191,9 @@ class RealSceneGenerator:
         self.footprints = {}
         # 저장 직전 관통 해소 + 중력 안착 (our_method/utils/physics_settle.py). None/false 면 끈다 (기존 동작과 동일).
         self.physics_settle = resolve_physics_settle_cfg(physics_settle)
+        # 안착 뒤 시뮬레이터 렌더를 입력 이미지에 겹쳐 물체 xy/yaw 를 다듬는다 (our_method/utils/overlay_refine.py).
+        # None/false 면 끈다. 물리 안착이 켜져 있을 때만 쓴다 (움직인 뒤 다시 안착해 관통을 푼다).
+        self.overlay_refine = resolve_overlay_refine_cfg(overlay_refine)
 
         # Load step 2 info
         with open(self.step_2_output_path, "r") as f:
@@ -296,8 +305,9 @@ class RealSceneGenerator:
     ):
         """Loads and aligns each object individually, saving per-object scene info."""
         scene = create_scene(floor=False)
-        og.sim.viewer_camera.image_width = self.w
-        og.sim.viewer_camera.image_height = self.h
+        # 해상도와 화각을 입력 카메라(Step 1 K)에 맞춘다. 맞추지 않으면 렌더(visualization, overlay_refine)가
+        # 입력 사진과 겹치지 않는다 (OmniGibson 기본 화각). 물체 배치에는 영향이 없다.
+        self._set_viewer_intrinsics()
         og.sim.viewer_camera.set_position_orientation(th.tensor(self.cam_pos, dtype=th.float), th.tensor(self.cam_quat, dtype=th.float))
         
         seg_dir = self.detected_categories["segmentation_dir"]
@@ -380,6 +390,13 @@ class RealSceneGenerator:
             
             take_photo(n_render_steps=50)
             wall_mount_fpaths = self.detected_categories["mount"][obj_idx]["wall"]
+            if wall_mount_fpaths is not None and is_scale_baked(obj.category, obj.model):
+                # 벽 정렬은 물체를 벽까지 늘린다(스케일 변경). 실치수가 구워진 모델(SAM3D)은 Step 3 에서 스케일을
+                # 바꾸지 않으므로 건너뛴다. Step 1 의 벽 부착 판단(GPT)이 틀리면 테이블 위 물체가 벽까지 늘어났다
+                # (LIBERO-10 00: 주스팩 x 배율 39.7, 길이 1.67m).
+                if self.verbose:
+                    log.info(f"[{obj_name}] 실치수 모델이라 벽 정렬(스케일 변경)을 건너뛴다: {wall_mount_fpaths}")
+                wall_mount_fpaths = None
             if wall_mount_fpaths is not None:
                 # Align object with the wall
                 for mount_wall_idx, wall_mount_fpath in enumerate(wall_mount_fpaths):
@@ -664,6 +681,14 @@ class RealSceneGenerator:
             if self.verbose:
                 log.info(f"[Scene {scene_count + 1} / {1}] skip depenetrating collisions.")
 
+        # --- 2.5 같은 조각 그룹: 대표 에셋을 개수만큼 그릇 위에 띄운다 (안착이 떨어뜨린다) ---
+        if self.drop_groups:
+            if self.physics_settle is None:
+                log.warning("[drop] physics_settle 이 꺼져 있어 조각을 떨어뜨리지 않는다 (대표 하나만 정렬 pose 로 남는다)")
+            else:
+                from our_method.utils.drop_pieces import spawn_drop_copies
+                spawn_drop_copies(scene, final_scene_info, self.drop_groups)
+
         # --- 3. Final Placement (Vertical Drop) ---
         if self.physics_settle is None:
             self._resolve_vertical_placement(scene_count, scene, obj_names, scene_graph_info, all_obj_bbox_info, final_scene_info)
@@ -678,6 +703,8 @@ class RealSceneGenerator:
             scene, settle_report = settle_scene(scene, final_scene_info, self.physics_settle)
             with open(f"{scene_save_dir}/physics_settle_report.json", "w+") as f:
                 json.dump(settle_report, f, indent=4, cls=NumpyTorchEncoder)
+            if self.overlay_refine is not None:
+                scene = self._overlay_refine(scene, scene_save_dir, final_scene_info)
         
         # --- 4. Save Final Visualization and Info ---
         self._save_final_outputs(scene_count, scene_save_dir, final_scene_info)
@@ -689,6 +716,37 @@ class RealSceneGenerator:
         
         # Return final info (though it's saved to disk)
         return final_scene_info
+
+    def _set_viewer_intrinsics(self):
+        """viewer camera 해상도/화각을 입력 카메라(Step 1 K)에 맞춘다. og.clear() 가 viewer camera 를 새로 만들어
+        기본 화각으로 되돌리므로 씬을 다시 로드한 뒤 렌더하기 전마다 부른다."""
+        set_viewer_intrinsics(self.K * (self.w / self.rgb.shape[1]), self.w, self.h)
+
+    def _overlay_refine(self, scene, scene_save_dir, final_scene_info):
+        """안착된 씬을 입력 카메라 시점으로 렌더해 Step 1 마스크와 겹치고 물체 xy/yaw 를 다듬는다.
+        움직인 물체가 있으면 물리 안착을 다시 돌린다. 결과: <scene_save_dir>/overlay_refine/"""
+        seg_dir = self.detected_categories["segmentation_dir"]
+        masks = {}
+        for name in final_scene_info["objects"]:
+            if final_scene_info["objects"][name].get("drop_group"):
+                continue        # 떨어뜨린 조각은 입력 마스크 자리로 되돌리지 않는다
+            p = os.path.join(seg_dir, f"{name}_nonprojected_mask.png")
+            if os.path.exists(p):
+                masks[name] = np.array(Image.open(p).convert("L")) > 127
+        out_dir = f"{scene_save_dir}/overlay_refine"
+        report = refine_scene(scene, final_scene_info, masks, self.rgb, self.overlay_refine, out_dir,
+                              tf_from_cam=settle_tf_from_cam, set_intrinsics=self._set_viewer_intrinsics)
+        if report["moved"] and not self.overlay_refine.get("resettle", True):
+            # 다시 안착시키지 않는다 (씬 재로드가 Isaac segfault 를 내는 씬이 있다: KIST 실측, 조각 복제본 포함 24개 물체).
+            # 옮긴 xy/yaw 는 refine_scene 이 final_scene_info 에 이미 반영했다
+            log.info(f"[overlay_refine] {len(report['moved'])}개 물체를 옮겼다 (resettle: false -> 물리 안착 다시 안 함)")
+        elif report["moved"]:
+            if self.verbose:
+                log.info(f"[overlay_refine] {len(report['moved'])}개 물체를 옮겨 물리 안착을 다시 돌린다: {report['moved']}")
+            scene, settle_report = settle_scene(scene, final_scene_info, self.physics_settle)
+            with open(f"{out_dir}/physics_settle_report.json", "w+") as f:
+                json.dump(settle_report, f, indent=4, cls=NumpyTorchEncoder)
+        return scene
 
     def _infer_scene_graph_and_adjust_height(self, scene, scene_info):
         """Infers object relationships and adjusts object height for vertical plausibility."""
@@ -872,6 +930,7 @@ class RealSceneGenerator:
 
     def _save_final_outputs(self, scene_count, scene_save_dir, final_scene_info):
         """Saves the final RGB visualization and scene info JSON."""
+        self._set_viewer_intrinsics()
         scene_rgb = take_photo(n_render_steps=10)
         H, W, _ = scene_rgb.shape
         resized_rgb = resize_image(self.rgb, height=H)
@@ -966,7 +1025,15 @@ class RealSceneGenerator:
         # Load scene information if it's a path
         if isinstance(scene_info, str):
             with open(scene_info, "r") as f:
-                scene_info = json.load(scene_info)
+                scene_info = json.load(f)
+
+        if scene_info.get("asset_pool_root"):
+            from our_method.utils.asset_pool import use_pool_usd
+            use_pool_usd(scene_info["asset_pool_root"])
+
+        if scene_info.get("background_mesh_dir"):
+            from our_method.utils.scene_background import load_scene_background
+            load_scene_background(scene_info)
 
         # Set viewer camera to proper pose
         cam_pose = scene_info["cam_pose"]
