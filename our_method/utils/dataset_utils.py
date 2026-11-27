@@ -14,17 +14,17 @@ pbar = None
 
 # Load articulated child link counts
 # This is nested dictionary, mapping category --> model --> (n_doors, n_drawers) tuple
-if os.path.exists(digital_cousins.ASSET_DIR):
-    with open(os.path.join(digital_cousins.ASSET_DIR, "articulation_info.json"), "r") as f:
-        ARTICULATION_INFO = json.load(f)
+def _read_optional_metadata(name):
+    path = os.path.join(digital_cousins.ASSET_DIR, name)
+    if not os.path.isfile(path):
+        return {}
+    with open(path) as file:
+        return json.load(file)
 
-    with open(os.path.join(digital_cousins.ASSET_DIR, "articulated_obj_valid_rotation_angle_range.json"), "r") as f:
-        ARTICULATION_VALID_ANGLES = json.load(f)
 
-    with open(os.path.join(digital_cousins.ASSET_DIR, "_tmp_reorientation_info.json"), "r") as f:
-        REORIENTATION_INFO = json.load(f)
-else:
-    print("Warning: ACDC assets have not been downloaded. Missing key metadata files.")
+ARTICULATION_INFO = _read_optional_metadata("articulation_info.json")
+ARTICULATION_VALID_ANGLES = _read_optional_metadata("articulated_obj_valid_rotation_angle_range.json")
+REORIENTATION_INFO = _read_optional_metadata("_tmp_reorientation_info.json")
 
 
 def show_progress(block_num, block_size, total_size):

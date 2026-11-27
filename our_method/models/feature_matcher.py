@@ -4,7 +4,7 @@ from PIL import Image
 import cv2
 from pathlib import Path
 import json
-import faiss
+from our_method.utils import faiss_compat as faiss
 import os
 from groundingdino.util.inference import load_image, annotate
 from groundingdino.datasets.transforms import RandomResize

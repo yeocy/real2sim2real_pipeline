@@ -11,7 +11,7 @@ import os
 import copy
 import json
 import cv2
-import faiss
+from our_method.utils import faiss_compat as faiss
 import digital_cousins
 import re
 import shutil
@@ -79,17 +79,17 @@ class TaskObjectExtraction:
         """
         Runs the digital cousin matcher. This does the following steps for each detected object from Step 1:
 
-        1. Use CLIP embeddings to find the top-K nearest OmniGibson dataset categories for a given box + mask
-        2. Select digital cousins using encoder features + GPT
+        1. Annotate detected objects in the SAPIEN scene input
+        2. Ask GPT for task objects
 
         Args:
             step_1_output_path (str): Absolute path to the output file generated from Step 1 (RealWorldExtractor)
             gpt_api_key (str): Valid GPT-4O compatible API key
             gpt_version (str): GPT version to use. Valid options are {"4o", "4v"}.
                 Default is "4o", which we've found to work empirically better than 4V
-            top_k_categories (int): Number of closest categories from the OmniGibson dataset from which digital
+            top_k_categories (int): Number of closest generated asset categories from which digital
                 cousin candidates will be selected
-            top_k_models (int): Number of closest asset digital cousin models from the OmniGibson dataset to select
+            top_k_models (int): Number of closest generated asset models to select
             top_k_poses (int): Number of closest asset digital cousin model poses to select
             n_digital_cousins (int): Number of digital cousins to select. This number cannot be greater than
                 @top_k_models

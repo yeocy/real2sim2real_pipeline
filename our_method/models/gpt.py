@@ -1993,7 +1993,7 @@ Now based on the following input, please give me appropriate answer.
 Task: {}
 Scene image: """
 
-        step1_and_2_text_prompt2 = """Scene objects: {}
+        step1_and_2_text_prompt2 = """Scene objects (object ID: category; use an object ID for parent_object): {}
 """
 
         # Fill text prompts
@@ -2038,7 +2038,7 @@ Scene image: """
             ],
             # TODO
             "temperature": 0,
-            "max_tokens": 500
+            "max_tokens": 1200
         }
         return task_object_extraction_and_spatial_reasoning_payload
     

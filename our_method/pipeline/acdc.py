@@ -8,20 +8,25 @@ import our_method
 import yaml
 import argparse
 import os
+from pathlib import Path
+import subprocess
 from copy import deepcopy
-from our_method.models.feature_matcher import FeatureMatcher
-from our_method.pipeline.extraction import RealWorldExtractor
-from our_method.pipeline.matching import DigitalCousinMatcher
-from our_method.pipeline.real_scene_generation import RealSceneGenerator
 
-from our_method.pipeline.task_proposals import TaskProposals
-from our_method.pipeline.task_object_extraction import TaskObjectExtraction
-from our_method.pipeline.task_object_spatial_reasoning import TaskObjectSpatialReasoning
-from our_method.pipeline.task_object_extraction_and_spatial_reasoning import TaskObjectExtractionAndSpatialReasoning
-from our_method.pipeline.task_object_retrieval import TaskObjectRetrieval
-from our_method.pipeline.task_scene_generation import TaskSceneGenerator
-from our_method.pipeline.task_object_resizing import TaskObjectResizing
-import omnigibson as og
+
+def _sapien_python():
+    """Use the dedicated simulator environment for subprocess stages."""
+    configured = os.environ.get("SAPIEN_PYTHON")
+    default = Path("/home/yeocy/Downloads/myanaconda/envs/airlab_sapien/bin/python")
+    executable = Path(configured).expanduser() if configured else default
+    if not executable.is_file():
+        raise FileNotFoundError(
+            f"SAPIEN Python is missing: {executable}. Set SAPIEN_PYTHON to the "
+            "dedicated SAPIEN environment interpreter."
+        )
+    # Keep the venv's python symlink. Resolving it selects the base bgsplat
+    # interpreter and drops packages installed only in airlab_sapien.
+    return str(executable.absolute())
+
 
 class ACDC:
     """
@@ -92,9 +97,101 @@ class ACDC:
             gpt_version (None or str): If specified, the GPT version to use (will override any value found in the
                 loaded config)
         """
+        # RGB-D folders enter the complete SAPIEN pipeline from raw inputs.
+        source = Path(input_path).expanduser().resolve() if input_path is not None else None
+        if source is not None and source.is_dir():
+            required = ("camera_info.json", "camera_depth.npy", "camera_rgb.png")
+            missing = [name for name in required if not (source / name).is_file()]
+            if missing:
+                raise ValueError(f"Invalid SAPIEN scene input {source}: missing {missing}")
+            repo = Path(__file__).resolve().parents[2]
+            output = (Path(save_dir).expanduser().resolve() if save_dir else
+                      repo / "our_method_test" / "libero_twin_scene" / source.name)
+            runner = Path(__file__).resolve().parents[2] / "our_method_test" / "run_full_sapien.py"
+            command = [_sapien_python(), str(runner), "--input", str(source),
+                       "--output", str(output), "--run-task"]
+            if gpt_version:
+                command.extend(["--gpt-version", str(gpt_version)])
+            env = os.environ.copy()
+            if gpt_api_key:
+                env["OPENAI_API_KEY"] = gpt_api_key
+            subprocess.run(command, check=True, env=env)
+            return output / "sapien_full_pipeline_report.json"
+
+        if step_1_output_path is not None and run_step_3 and not run_step_1:
+            step1 = Path(step_1_output_path).expanduser().resolve()
+            output = Path(save_dir).expanduser().resolve() if save_dir else step1.parents[1] / "sapien_acdc"
+            adapted_input = output / "sapien_input"
+            scripts = Path(__file__).resolve().parents[2] / "our_method_test"
+            subprocess.run([_sapien_python(), str(scripts / "step1_to_sapien_input.py"),
+                            "--step1", str(step1), "--input", str(adapted_input),
+                            "--output", str(output)], check=True)
+            subprocess.run([_sapien_python(), str(scripts / "run_sapien_pipeline.py"),
+                            "--input", str(adapted_input), "--output", str(output)], check=True)
+            return output / "sapien" / "pipeline_report.json"
+
+        # Single RGB image: run segmentation/depth once, then generate new
+        # SAPIEN assets directly from the Step 1 masks. The cousin catalog is
+        # not part of this scene representation.
+        if (source is not None and source.is_file() and run_step_1 and run_step_3
+                and not any((run_step_4, run_step_5, run_step_4_and_5,
+                             run_step_6, run_step_7, run_task_object_resizing,
+                             task_proposals))):
+            from our_method.models.feature_matcher import FeatureMatcher
+            from our_method.pipeline.extraction import RealWorldExtractor
+            from our_method.pipeline.real_scene_generation import RealSceneGenerator
+            output = Path(save_dir).expanduser().resolve() if save_dir else source.parent / "acdc_output"
+            extraction = deepcopy(self.config["pipeline"]["RealWorldExtractor"]["call"])
+            extraction["save_dir"] = str(output)
+            if gpt_api_key is not None:
+                extraction["gpt_api_key"] = gpt_api_key
+            if gpt_version is not None:
+                extraction["gpt_version"] = gpt_version
+            if not extraction.get("gpt_api_key"):
+                raise ValueError("Single RGB extraction requires a GPT API key; "
+                                 "RGB-D scene directories do not require one")
+            fm = FeatureMatcher(**self.config["models"]["FeatureMatcher"])
+            extractor = RealWorldExtractor(feature_matcher=fm,
+                                           verbose=self.config["pipeline"]["verbose"])
+            success, step1 = extractor(input_path=str(source), **extraction)
+            if not success:
+                raise RuntimeError("SAPIEN Step 1 extraction failed")
+            generator = RealSceneGenerator(verbose=self.config["pipeline"]["verbose"])
+            generation = deepcopy(self.config["pipeline"]["RealSceneGenerator"]["call"])
+            generation["save_dir"] = str(output)
+            success, step3 = generator(step_1_output_path=step1, **generation)
+            if not success:
+                raise RuntimeError("SAPIEN Step 3 generation failed")
+            return Path(step3).parent / "scene_0" / "sapien" / "pipeline_report.json"
+
+        # Legacy image-only ML stages are imported only when selected. Scene
+        # generation below still needs conversion to the SAPIEN representation.
+        if run_step_1 or run_step_2 or run_step_6:
+            from our_method.models.feature_matcher import FeatureMatcher
+        if run_step_1:
+            from our_method.pipeline.extraction import RealWorldExtractor
+        if run_step_2:
+            from our_method.pipeline.matching import DigitalCousinMatcher
+        if run_step_3:
+            from our_method.pipeline.real_scene_generation import RealSceneGenerator
+        if task_proposals:
+            from our_method.pipeline.task_proposals import TaskProposals
+        if run_step_4:
+            from our_method.pipeline.task_object_extraction import TaskObjectExtraction
+        if run_step_5:
+            from our_method.pipeline.task_object_spatial_reasoning import TaskObjectSpatialReasoning
+        if run_step_4_and_5:
+            from our_method.pipeline.task_object_extraction_and_spatial_reasoning import TaskObjectExtractionAndSpatialReasoning
+        if run_step_6:
+            from our_method.pipeline.task_object_retrieval import TaskObjectRetrieval
+        if run_step_7:
+            from our_method.pipeline.task_scene_generation import TaskSceneGenerator
+        if run_task_object_resizing:
+            from our_method.pipeline.task_object_resizing import TaskObjectResizing
+
         # Copy config, and potentially overwrite GPT API key
         config = deepcopy(self.config)
-        save_dir = f"{os.path.dirname(input_path)}/acdc_output"
+        save_dir = str(Path(save_dir).expanduser().resolve()) if save_dir else f"{os.path.dirname(input_path)}/acdc_output"
         # Cfg에 Save dir 설정
         for step in ["RealWorldExtractor", "DigitalCousinMatcher", "RealSceneGenerator", "TaskProposals",
                      "TaskObjectExtraction", "TaskObjectSpatialReasoning", "TaskObjectExtractionAndSpatialReasoning", "TaskObjectRetrieval", "TaskObjectResizing", "TaskSceneGenerator"]:
@@ -134,8 +231,7 @@ class ACDC:
 
         """)
         if run_step_1 or run_step_2 or run_step_6:
-            # We are running at least step 1 or step 2, so create FeatureMatcher
-            fm = FeatureMatcher(**config["models"]["FeatureMatcher"])
+            fm = FeatureMatcher(**config["models"]["FeatureMatcher"]) if run_step_1 else None
 
             # Create RealWorldExtractor and run
             if run_step_1:
@@ -271,7 +367,8 @@ class ACDC:
                     step_1_output_path=step_1_output_path,
                     step_2_output_path=step_2_output_path,
                     step_3_output_path=step_3_output_path,
-                    task_object_extraction_output_path= task_object_extraction_output_path,
+                    task_object_extraction_output_path=(task_object_extraction_output_path or
+                                                        locals().get("step_4_output_path")),
                     **config["pipeline"]["TaskObjectSpatialReasoning"]["call"],
                 )
                 if not success:
@@ -318,11 +415,13 @@ class ACDC:
                     feature_matcher=fm,
                     verbose=config["pipeline"]["verbose"],
                 )
-                success, task_feature_matching_path = step_6(
+                success, step_6_output_path = step_6(
                     step_1_output_path=step_1_output_path,
                     step_2_output_path=step_2_output_path,
                     step_3_output_path=step_3_output_path,
-                    task_spatial_reasoning_output_path = task_spatial_reasoning_output_path,
+                    task_spatial_reasoning_output_path=(task_spatial_reasoning_output_path or
+                                                        locals().get("step_5_output_path") or
+                                                        locals().get("step_4_and_5_output_path")),
                     **config["pipeline"]["TaskObjectRetrieval"]["call"],
                     find_front_view = find_front_view
                 )
@@ -345,7 +444,8 @@ class ACDC:
                     verbose=config["pipeline"]["verbose"],
                 )
                 success, obj_resizing_output_path = obj_resizing(
-                    task_feature_matching_path = task_object_retrieval_path,
+                    task_feature_matching_path=(task_object_retrieval_path or
+                                                locals().get("step_6_output_path")),
                     **config["pipeline"]["TaskObjectResizing"]["call"],
                     resizing = resizing
                 )
@@ -371,12 +471,23 @@ class ACDC:
                     step_1_output_path=step_1_output_path,
                     step_2_output_path=step_2_output_path,
                     step_3_output_path=step_3_output_path,
-                    task_feature_matching_path = task_object_resizing_path,
+                    task_feature_matching_path=(task_object_resizing_path or
+                                                locals().get("obj_resizing_output_path") or
+                                                task_object_retrieval_path or
+                                                locals().get("step_6_output_path")),
                     # task_feature_matching_path = task_object_retrieval_path,
                     **config["pipeline"]["TaskSceneGenerator"]["call"],
                 )
                 if not success:
                     raise ValueError("Failed ACDC Step 7!")
+
+        for result_name in ("step_7_output_path", "obj_resizing_output_path",
+                            "step_6_output_path", "step_4_and_5_output_path",
+                            "step_5_output_path", "step_4_output_path",
+                            "task_proposals_path", "step_3_output_path",
+                            "step_2_output_path", "step_1_output_path"):
+            if locals().get(result_name) is not None:
+                return locals()[result_name]
                 
 def main(args):
 
@@ -391,7 +502,6 @@ def main(args):
         step_2_output_path=args.step_2_output_path,
         gpt_api_key=args.gpt_api_key,
     )
-    og.shutdown()
 
 
 if __name__ == "__main__":

@@ -1,50 +1,23 @@
+"""Reload and render a generated SAPIEN scene from its scene_info.json."""
+
 import argparse
-import json
-import os
-import digital_cousins
-import omnigibson as og
-from omnigibson.macros import gm
-from omnigibson.utils.ui_utils import KeyboardEventHandler
-from digital_cousins.pipeline.generation import SimulatedSceneGenerator
-import omnigibson.lazy as lazy
+from pathlib import Path
+import subprocess
+import sys
 
 
-def on_escape_pressed():
-    og.clear()
-    og.shutdown()
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scene_info_path", type=Path, required=True)
+    parser.add_argument("--no-render", action="store_true")
+    args = parser.parse_args()
+    info_path = args.scene_info_path.expanduser().resolve()
+    renderer = Path(__file__).resolve().parents[2] / "our_method_test" / "load_sapien_scene.py"
+    command = [sys.executable, str(renderer), "--scene_info_path", str(info_path)]
+    if args.no_render:
+        command.append("--no-render")
+    subprocess.run(command, check=True)
 
-def main(args):
-    # Load relevant input information
-    with open(args.scene_info_path, "r") as f:
-        scene_info = json.load(f)
-
-    h, w = scene_info["resolution"]
-    gm.DEFAULT_VIEWER_HEIGHT = h
-    gm.DEFAULT_VIEWER_WIDTH = w
-
-    og.launch()
-    scene = SimulatedSceneGenerator.load_cousin_scene(scene_info=scene_info, visual_only=True)
-    
-    # Allow user to teleoperate the camera
-    cam_mover = og.sim.enable_viewer_camera_teleoperation()
-
-    KeyboardEventHandler.initialize()
-    KeyboardEventHandler.add_keyboard_callback(
-        key=lazy.carb.input.KeyboardInput.ESCAPE,
-        callback_fn=on_escape_pressed
-    )
-
-    # Print out additional keyboard commands
-    print(f"\t ESC: Exit")
-
-    # Loop indefinitely
-    while True:
-        og.sim.render()
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--scene_info_path", type=str, default=os.path.join(os.path.dirname(digital_cousins.ROOT_DIR), "tests/acdc_output/step_3_output/scene_0/scene_0_info.json"),
-                        help="Absolute path to acdc output scene info path.")
-
-    args = parser.parse_args()
-    main(args)
+    main()

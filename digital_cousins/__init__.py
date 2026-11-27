@@ -1,8 +1,10 @@
 import os
+from importlib.util import find_spec
 
-# Make sure robomimic registers these models
-import digital_cousins.utils.robomimic_utils
-import digital_cousins.envs
+# Register the custom observation encoders when the policy stack is installed.
+# Scene generation does not require robomimic or OmniGibson at import time.
+if find_spec("robomimic") is not None and find_spec("fpsample") is not None:
+    import digital_cousins.utils.robomimic_utils
 
 # Set hardcoded-macros
 ROOT_DIR = os.path.dirname(__file__)

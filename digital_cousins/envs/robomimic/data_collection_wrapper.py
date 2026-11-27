@@ -1,5 +1,5 @@
-from digital_cousins.utils.processing_utils import NumpyTorchEncoder
-from omnigibson.envs.env_wrapper import EnvironmentWrapper
+from our_method.envs.sapien.json_utils import NumpyTorchEncoder
+from our_method.envs.sapien.wrapper import SapienEnvironmentWrapper
 import robomimic.envs.env_base as EB
 import json
 import h5py
@@ -52,9 +52,9 @@ def process_traj_to_hdf5(traj_data, hdf5_file, traj_grp_name):
     traj_grp.create_dataset("truncated", data=np.stack(truncated, axis=0))
 
 
-class DataCollectionWrapper(EnvironmentWrapper):
+class DataCollectionWrapper(SapienEnvironmentWrapper):
     """
-    An OmniGibson environment wrapper for collecting data in robomimic format.
+    A SAPIEN environment wrapper for collecting data in robomimic format.
     """
 
     def __init__(self, env, path, only_successes=True):

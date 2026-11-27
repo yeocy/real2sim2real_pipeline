@@ -19,7 +19,11 @@ python 4_evaluate_policy.py \
 
 
 # Necessary to make sure robomimic registers these modules
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import digital_cousins
+from our_method.envs.robomimic.env_sapien import EnvSapien
 
 import argparse
 import os
@@ -48,10 +52,9 @@ from robomimic.envs.wrappers import EnvWrapper
 from robomimic.algo import RolloutPolicy
 from robomimic.scripts.playback_dataset import DEFAULT_CAMERAS
 
-import omnigibson as og
 
 # Modify default cameras
-DEFAULT_CAMERAS[EB.EnvType.OMNIGIBSON_TYPE] = [None]    # None corresponds to viewer camera
+DEFAULT_CAMERAS[EB.EnvType.SAPIEN_TYPE] = [None]
 
 def rollout(policy, env, horizon, render=False, video_writer=None, video_skip=5, return_obs=False, camera_names=None, real=False, rate_measure=None):
     """
@@ -231,27 +234,13 @@ def run_trained_agent(args):
         # read horizon from config
         rollout_horizon = config.experiment.rollout.horizon
 
-    eval_idx = ckpt_dict["env_metadata"]['env_kwargs']['og_config']['wrapper']['eval_idx']
-
-    # Set target object to rollout policy
-    if args.eval_category_model_link_name not in {None, "None", "none", ""}:
-        eval_category, eval_model, eval_link = args.eval_category_model_link_name.split(",")
-        ckpt_dict["env_metadata"]['env_kwargs']['og_config']['wrapper']['cab_categories'][eval_idx] = eval_category
-        ckpt_dict["env_metadata"]['env_kwargs']['og_config']['wrapper']['cab_models'][eval_idx] = eval_model
-        if eval_link != "":
-            ckpt_dict["env_metadata"]['env_kwargs']['og_config']['wrapper']['cab_links'][eval_idx] = eval_link
-    
-    # Change randomization parameters during evaluation
-    if args.eval_bbox_rand not in {None, "None", "none", ""}:
-        bbox_rand = [float(_rand) for _rand in args.eval_bbox_rand.split(',')]
-        ckpt_dict["env_metadata"]['env_kwargs']['og_config']['wrapper']['bbox_randomization'][eval_idx] = bbox_rand
-
-    if args.eval_xyz_rand not in {None, "None", "none", ""}:
-        xyz_rand = [float(_rand) for _rand in args.eval_xyz_rand.split(',')]
-        ckpt_dict["env_metadata"]['env_kwargs']['og_config']['wrapper']['xyz_randomization'] = xyz_rand
-
-    if args.eval_z_rot_rand not in {None, "None", "none", ""}:
-        ckpt_dict["env_metadata"]['env_kwargs']['og_config']['wrapper']['z_rot_randomization'] = args.eval_z_rot_rand
+    unsupported = {"eval_category_model_link_name": args.eval_category_model_link_name,
+                   "eval_bbox_rand": args.eval_bbox_rand,
+                   "eval_xyz_rand": args.eval_xyz_rand,
+                   "eval_z_rot_rand": args.eval_z_rot_rand}
+    if any(value not in {None, "None", "none", ""} for value in unsupported.values()):
+        raise ValueError("Legacy cabinet and randomization flags require a SAPIEN task configuration; "
+                         "create a SAPIEN scene with the desired assets and goal instead.")
 
     # HACK: assume absolute actions for now if using diffusion policy on real robot
     if (algo_name == "diffusion_policy") and EnvUtils.is_real_robot_gprs_env(env_meta=ckpt_dict["env_metadata"]):
@@ -383,10 +372,6 @@ def run_trained_agent(args):
         data_grp.attrs["env_args"] = json.dumps(env.serialize(), indent=4) # environment info
         data_writer.close()
         print("Wrote dataset trajectories to {}".format(args.dataset_path))
-
-    # Shutdown OG at the end
-    og.shutdown()
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

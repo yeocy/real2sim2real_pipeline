@@ -11,7 +11,7 @@ import os
 import copy
 import json
 import cv2
-import faiss
+from our_method.utils import faiss_compat as faiss
 import digital_cousins
 import re
 import shutil
@@ -103,7 +103,9 @@ class TaskObjectExtractionAndSpatialReasoning:
             """)
         gpt = GPT(api_key=gpt_api_key, version=gpt_version, log_dir_tail="_TaskObjExtractionAndSpatialReasoning")
 
-        scene_objects_str = str(detected_categories_info["names"])
+        names = detected_categories_info["names"]
+        labels = detected_categories_info.get("phrases_recaptioned", names)
+        scene_objects_str = json.dumps(dict(zip(names, labels)))
         # print(f"scene_objects_str: {scene_objects_str}")
 
         # get GPT query payload
@@ -124,6 +126,8 @@ class TaskObjectExtractionAndSpatialReasoning:
         # Parse GPT response
         gpt_json = self.extract_json_from_text(gpt_text_response)
         print(f"gpt_json: {gpt_json}")
+        if not isinstance(gpt_json, dict) or not gpt_json:
+            raise ValueError("Task reasoning response must contain a nonempty JSON object")
 
         # Split scenarios
         task_object_extraction_and_spatial_reasoning_info_list = []
@@ -161,26 +165,20 @@ class TaskObjectExtractionAndSpatialReasoning:
         """
         Extract JSON data from text that contains triple backtick delimited JSON.
         """
-        # Regex pattern to find text between ```json and ```
-        pattern = r'```json\s*([\s\S]*?)\s*```'
-
-        # Search for the pattern in the text
-        match = re.search(pattern, text)
-
-        if match:
-            # Extract the JSON string
-            json_str = match.group(1)
-
-            try:
-                # Parse the JSON string
-                json_data = json.loads(json_str)
-                return json_data
-            except json.JSONDecodeError as e:
-                print(f"❌ Error parsing JSON: {e}")
-                return None
-        else:
-            print("No JSON found in the text")
-            return None
+        match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', text, re.IGNORECASE)
+        candidate = match.group(1) if match else text.strip()
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            decoder = json.JSONDecoder()
+            start = candidate.find("{")
+            if start >= 0:
+                try:
+                    result, _ = decoder.raw_decode(candidate[start:])
+                    return result
+                except json.JSONDecodeError:
+                    pass
+        return None
 
     def image_bbox_annotations(self, real_scene_img_path, detected_categories_info):
         """

@@ -18,8 +18,9 @@ pipeline:
       captions: null
       camera_intrinsics_matrix: null
       depth_max_limit: 20.0
-      filter_backsplash: true
-      infer_aligned_wall: true
+      filter_backsplash: false
+      infer_mounting_type: false
+      infer_aligned_wall: false
       visualize: false
 
   DigitalCousinMatcher:

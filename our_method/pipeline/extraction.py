@@ -18,7 +18,7 @@ from our_method.models.gpt import GPT
 from our_method.models.perspective_fields import PerspectiveFields
 from our_method.models.depth_anything_v2 import DepthAnythingV2
 from our_method.utils.processing_utils import create_polygon_from_vertices, NumpyTorchEncoder, filter_large_masks, \
-    unprocess_depth_linear, compute_point_cloud_from_depth, annotate, mask_intersection_area, mask_area, \
+    process_depth_linear, unprocess_depth_linear, compute_point_cloud_from_depth, annotate, mask_intersection_area, mask_area, \
     shrink_mask, denoise_obj_point_cloud, distance_to_plane, get_aabb_vertices, \
     project_vertices_to_plane, get_possible_obj_on_wall
 
@@ -72,6 +72,8 @@ class RealWorldExtractor:
             gpt_version="4o",
             captions=None,
             camera_intrinsics_matrix=None,
+            input_depth_path=None,
+            camera_info=None,
             depth_max_limit=20.,
             filter_backsplash=True,
             infer_mounting_type=True,
@@ -157,6 +159,13 @@ class RealWorldExtractor:
 
         # Save resized image
         resized_rgb.save(input_path)
+
+        if camera_intrinsics_matrix is None and camera_info is not None:
+            camera_intrinsics_matrix = np.asarray(camera_info["intrinsics"]["matrix"], dtype=float)
+        if camera_intrinsics_matrix is not None:
+            camera_intrinsics_matrix = np.asarray(camera_intrinsics_matrix, dtype=float).copy()
+            camera_intrinsics_matrix[0, :] *= new_width / raw_width
+            camera_intrinsics_matrix[1, :] *= new_height / raw_height
 
         if self.verbose:
             print(f"Input image ({raw_width}, {raw_height}) resized to ({new_width}, {new_height})")
@@ -273,10 +282,21 @@ class RealWorldExtractor:
 
         depth_path = f"{save_dir}/step_1_depth.png"
         depth_limits = np.array([0, depth_max_limit])
-        depth_estimator = DepthAnythingV2(device=self.device)
-        depth_estimator.estimate_depth_linear(input_path=input_path, output_path=depth_path, depth_limits=depth_limits)
-        depth_estimator.to('cpu')
-        del depth_estimator
+        if input_depth_path is not None:
+            measured_depth = np.load(input_depth_path).squeeze().astype(np.float32)
+            if measured_depth.shape != (raw_height, raw_width):
+                raise ValueError("RGB and measured depth resolutions differ")
+            measured_depth = cv2.resize(measured_depth, (new_width, new_height),
+                                        interpolation=cv2.INTER_NEAREST)
+            encoded_depth = process_depth_linear(measured_depth,
+                                                 in_limits=depth_limits,
+                                                 use_16bit=True)
+            Image.fromarray(encoded_depth).save(depth_path)
+        else:
+            depth_estimator = DepthAnythingV2(device=self.device)
+            depth_estimator.estimate_depth_linear(input_path=input_path, output_path=depth_path, depth_limits=depth_limits)
+            depth_estimator.to('cpu')
+            del depth_estimator
 
         if self.verbose:
             print("""

@@ -1,12 +1,12 @@
-from omnigibson.envs.env_wrapper import EnvironmentWrapper
+from our_method.envs.sapien.wrapper import SapienEnvironmentWrapper
 
 
-class SkillWrapper(EnvironmentWrapper):
+class SkillWrapper(SapienEnvironmentWrapper):
     """
-    An OmniGibson environment wrapper for leveraging skills. Interface must be implemented by subclass
+    A SAPIEN environment wrapper for deploying skills. Subclasses implement the task steps.
 
     Args:
-        env (OmniGibsonEnv): The environment to wrap
+        env (EnvSapien): The environment to wrap
         use_delta_commands (bool): Whether robot should be using delta commands or not
     """
     def __init__(self, env, use_delta_commands=False):

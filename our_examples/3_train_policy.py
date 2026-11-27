@@ -9,9 +9,11 @@ python 3_train_policy.py \
 
 
 # Necessary to make sure robomimic registers these modules
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import our_method
-import omnigibson as og
-import json
+from our_method.envs.robomimic.env_sapien import EnvSapien
 from robomimic.scripts.train import main as train_main
 import argparse
 
@@ -75,17 +77,12 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    with open(args.config, "r") as f:
-        config = json.load(f)
-
-    # If args.output is None, make output path be in acdc root dir
+    if args.config is None and args.algo is None:
+        args.config = str(Path(__file__).resolve().parents[1] /
+                          "digital_cousins/configs/training/bc_sapien.json")
+    # Put policy outputs alongside the repository by default.
     if args.output is None:
-        name = config["experiment"]["name"] if args.name is None else args.name
         args.output = f"{our_method.ROOT_DIR}/../training_results"
 
     # Process dataset
     train_main(args)
-
-    # Shutdown OG at the end
-    og.shutdown()
-

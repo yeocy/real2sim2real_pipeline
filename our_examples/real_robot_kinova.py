@@ -83,13 +83,9 @@ from tf.transformations import quaternion_from_euler
 from message_filters import Subscriber, TimeSynchronizer
 from message_filters import Subscriber, ApproximateTimeSynchronizer
 
-# import omnigibson as og
 NAMESPACE = "/my_gen3_lite" # Set to your namespace if using one (e.g., "/gen3_lite")
 import cv2
 from cv_bridge import CvBridge, CvBridgeError
-
-# # Modify default cameras
-# DEFAULT_CAMERAS[EB.EnvType.OMNIGIBSON_TYPE] = [None]    # None corresponds to viewer camera
 
 class EnvRealKinova():
     """Wrapper class for real panda environment"""

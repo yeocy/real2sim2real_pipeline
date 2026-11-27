@@ -9,7 +9,6 @@ import torch
 import argparse
 from digital_cousins.models.gpt import GPT
 import digital_cousins
-import omnigibson as og
 
 TEST_DIR = os.path.dirname(__file__)
 SAVE_DIR = f"{TEST_DIR}/test_acdc_output"
@@ -181,19 +180,12 @@ def test_acdc_step_3(args):
     del pipeline
 
 
-# OG test should always be at the end since it requires a full shutdown during termination
-def test_og(args):
-    import omnigibson as og
-    from omnigibson.macros import gm
-    gm.HEADLESS = True
-    og.launch()
-
-    print()
-    print("*" * 30)
-    print("All tests successfully completed!")
-    print("*" * 30)
-    print()
-    og.shutdown()
+def test_sapien(args):
+    import sapien
+    scene = sapien.Scene()
+    scene.add_ground(0)
+    scene.step()
+    assert scene.timestep > 0
 
 
 def main(args):
@@ -224,12 +216,7 @@ def main(args):
     test_acdc_step_2(args)
     print("################### 000 ###################")
     test_acdc_step_3(args)
-    og.shutdown()
-
-    # Final test -- OG should always come at the end
-    # This og test cannot run together with test_acdc_step_3
-    # because the simulator can only be launched once, and after calling og.shutdown(), the whole process will terminate
-    # test_og(args)
+    # test_sapien(args)
 
 
 if __name__ == "__main__":

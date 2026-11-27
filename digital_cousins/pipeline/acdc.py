@@ -8,12 +8,8 @@ import digital_cousins
 import yaml
 import argparse
 import os
+from pathlib import Path
 from copy import deepcopy
-from digital_cousins.models.feature_matcher import FeatureMatcher
-from digital_cousins.pipeline.extraction import RealWorldExtractor
-from digital_cousins.pipeline.matching import DigitalCousinMatcher
-from digital_cousins.pipeline.generation import SimulatedSceneGenerator
-import omnigibson as og
 
 class ACDC:
     """
@@ -42,6 +38,9 @@ class ACDC:
             step_2_output_path=None,
             gpt_api_key=None,
             gpt_version=None,
+            run_step_4_and_5=False,
+            run_step_6=False,
+            run_step_7=False,
     ):
         """
         Executes ACDC, running the following steps:
@@ -68,9 +67,25 @@ class ACDC:
             gpt_version (None or str): If specified, the GPT version to use (will override any value found in the
                 loaded config)
         """
+        if (Path(input_path).is_dir() or
+                (step_1_output_path is not None and run_step_3 and not run_step_1) or
+                (Path(input_path).is_file() and run_step_1 and run_step_3)):
+            from our_method.pipeline.acdc import ACDC as SapienACDC
+            return SapienACDC().run(input_path=input_path, save_dir=save_dir,
+                                    step_1_output_path=step_1_output_path,
+                                    run_step_1=run_step_1, run_step_3=run_step_3,
+                                    run_step_4_and_5=run_step_4_and_5,
+                                    run_step_6=run_step_6, run_step_7=run_step_7,
+                                    gpt_api_key=gpt_api_key, gpt_version=gpt_version)
+
+        from digital_cousins.models.feature_matcher import FeatureMatcher
+        from digital_cousins.pipeline.extraction import RealWorldExtractor
+        from digital_cousins.pipeline.matching import DigitalCousinMatcher
+        from digital_cousins.pipeline.generation import SimulatedSceneGenerator
+
         # Copy config, and potentially overwrite GPT API key
         config = deepcopy(self.config)
-        save_dir = f"{os.path.dirname(input_path)}/acdc_output"
+        save_dir = str(Path(save_dir).expanduser().resolve()) if save_dir else f"{os.path.dirname(input_path)}/acdc_output"
         for step in ["RealWorldExtractor", "DigitalCousinMatcher", "SimulatedSceneGenerator"]:
             cur_save_dir = config["pipeline"][step]["call"].get("save_dir", None)
             assert cur_save_dir is None, f"save_dir should not be specified in {step} config! Got: {cur_save_dir}"
@@ -92,8 +107,7 @@ class ACDC:
 
         """)
         if run_step_1 or run_step_2:
-            # We are running at least step 1 or step 2, so create FeatureMatcher
-            fm = FeatureMatcher(**config["models"]["FeatureMatcher"])
+            fm = FeatureMatcher(**config["models"]["FeatureMatcher"]) if run_step_1 else None
 
             # Create RealWorldExtractor and run
             if run_step_1:
@@ -163,6 +177,10 @@ class ACDC:
                 if not success:
                     raise ValueError("Failed ACDC Step 3!")
 
+        for result_name in ("step_3_output_path", "step_2_output_path", "step_1_output_path"):
+            if locals().get(result_name) is not None:
+                return locals()[result_name]
+
 
 def main(args):
     # Create ACDC and run
@@ -176,7 +194,6 @@ def main(args):
         step_2_output_path=args.step_2_output_path,
         gpt_api_key=args.gpt_api_key,
     )
-    og.shutdown()
 
 
 if __name__ == "__main__":
