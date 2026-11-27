@@ -1,8 +1,11 @@
 """Copy selected ML dependencies into airlab_sapien without modifying acdc."""
 
-from pathlib import Path
 import argparse
+import os
+from pathlib import Path
 import shutil
+import subprocess
+import sysconfig
 
 
 PACKAGES = (
@@ -20,11 +23,20 @@ MODEL_REPOS = (
 
 
 def main():
+    acdc_site = os.environ.get("ACDC_SITE")
+    acdc_python = os.environ.get("ACDC_PYTHON")
+    if not acdc_site and acdc_python:
+        acdc_site = subprocess.check_output(
+            [acdc_python, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+            text=True,
+        ).strip()
+    if not acdc_site:
+        acdc_site = "/home/yeocy/Downloads/myanaconda/envs/acdc/lib/python3.10/site-packages"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--acdc-site", type=Path,
-                        default=Path("/home/yeocy/Downloads/myanaconda/envs/acdc/lib/python3.10/site-packages"))
+                        default=Path(acdc_site))
     parser.add_argument("--sapien-site", type=Path,
-                        default=Path("/home/yeocy/Downloads/myanaconda/envs/airlab_sapien/lib/python3.10/site-packages"))
+                        default=Path(sysconfig.get_paths()["purelib"]))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     args.sapien_site.mkdir(parents=True, exist_ok=True)

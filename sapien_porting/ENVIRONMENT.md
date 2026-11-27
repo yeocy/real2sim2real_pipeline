@@ -6,16 +6,14 @@
 
 재생성할 때는 아래 명령을 사용한다. 공유 기반인 `bgsplat`을 유지해야 한다.
 
-저장소 루트의 `./install.sh`는 이제 `sapien_porting/setup_env.sh`를 실행한다. 이전의 OmniGibson 설치 단계는 제거했다. 기본 전용 환경 경로를 바꾸려면 `SAPIEN_ENV_DIR`, 공유 기반 Python을 바꾸려면 `BGSPLAT_PYTHON`을 지정한다.
+저장소 루트의 `./install.sh`는 이제 `sapien_porting/setup_env.sh`를 실행한다. 이전의 OmniGibson 설치 단계는 제거했다. 다른 컴퓨터에서는 `SAPIEN_ENV_DIR`, `BGSPLAT_PYTHON`, `ACDC_PYTHON`을 자신의 경로로 지정한다. `sync_local_ml_deps.py`는 `ACDC_PYTHON`에서 실제 site-packages 경로를 찾고, 실행 중인 SAPIEN Python의 site-packages로 복사한다. 필요하면 `ACDC_SITE` 또는 `--acdc-site`로 원본 경로를 직접 지정할 수 있다.
 
 ```bash
-/home/yeocy/Downloads/myanaconda/envs/bgsplat/bin/python -m venv --system-site-packages \
-  /home/yeocy/Downloads/myanaconda/envs/airlab_sapien
-/home/yeocy/Downloads/myanaconda/envs/airlab_sapien/bin/python -m pip install \
-  'sapien==3.0.0b1' 'trimesh==4.10.1' 'open3d==0.19.0' \
-  'fast-simplification==0.2.0' 'xatlas==0.0.11'
-/home/yeocy/Downloads/myanaconda/envs/airlab_sapien/bin/python \
-  sapien_porting/sync_local_ml_deps.py
+export BGSPLAT_PYTHON=/path/to/bgsplat/bin/python
+export ACDC_PYTHON=/path/to/acdc/bin/python
+export SAPIEN_ENV_DIR=/path/to/airlab_sapien
+./install.sh
+export SAPIEN_PYTHON="$SAPIEN_ENV_DIR/bin/python"
 ```
 
 `sync_local_ml_deps.py`는 `acdc`의 선택된 패키지만 읽어 복사한다. 네트워크 없이 재구성하려면 원래 `acdc` 설치, 저장소의 `deps/` 모델 소스, `checkpoints/`의 GroundingDINO·SAM2·DepthAnything 체크포인트와 로컬 Torch Hub 모델 캐시가 있어야 한다. FAISS는 기존 바이너리가 NumPy 2와 호환되지 않아 저장소의 `our_method.utils.faiss_compat`가 해당 사용 범위의 L2 검색을 수행한다. 단일 RGB의 GPT 호출에는 별도 API 키가 필요하다.
@@ -25,6 +23,6 @@
 검증 명령:
 
 ```bash
-/home/yeocy/Downloads/myanaconda/envs/airlab_sapien/bin/python -c \
+"$SAPIEN_PYTHON" -c \
   'import sapien, gsplat, open3d, trimesh; print(sapien.__version__)'
 ```

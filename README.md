@@ -68,6 +68,24 @@ ACDC().run(input_path="/path/to/INPUT_DIR", save_dir="/path/to/OUTPUT_DIR")
 
 Step 1에는 로컬 ML 모델 소스와 체크포인트, GPT API 키가 필요하다. SAM3D 추론은 별도 서비스에서 수행하며 PNG·NPY 마스크를 보내고 GLB 메시를 받는다. SAPIEN 장면 생성, 렌더, 배경 GS와 합성은 전용 환경에서 실행된다. 이 저장소의 `assets`, `checkpoints`, `deps`는 로컬의 별도 작업 공간을 가리키는 심볼릭 링크이며 GitHub에 모델 가중치와 입력·생성 데이터를 포함하지 않는다.
 
+### 다른 컴퓨터에서 실행할 때
+
+**GitHub 브랜치만 clone해서는 전체 파이프라인이 실행되지 않는다.** 입력 RGB-D, ML 체크포인트와 `deps` 모델 소스, `bgsplat`·`acdc` 환경, SAM3D 서비스 접근 권한은 별도로 준비해야 한다. 이 작업 공간의 `assets`, `checkpoints`, `deps` 심볼릭 링크도 Git에 포함되지 않는다. 새 컴퓨터에서 해당 디렉터리를 배치하거나 자신의 경로로 연결한다.
+
+```bash
+git clone -b airlab_twin_sapien https://github.com/yeocy/real2sim2real_pipeline.git
+cd real2sim2real_pipeline
+export BGSPLAT_PYTHON=/path/to/bgsplat/bin/python
+export ACDC_PYTHON=/path/to/acdc/bin/python
+export SAPIEN_ENV_DIR=/path/to/airlab_sapien
+./install.sh
+export SAPIEN_PYTHON="$SAPIEN_ENV_DIR/bin/python"
+export SAM3D_FROM_MASK=/path/to/SAM3D/sam3d_from_mask.sh
+export OPENAI_API_KEY=YOUR_KEY
+```
+
+SAM3D 서비스는 `SAM3_USER`, `SAM3_IP`, `SAM3_PORT`, `SAM3_PASS`, 필요하면 `SAM3_WORK_DIR`을 새 컴퓨터의 접속 정보로 지정한다. 해당 서비스 스크립트가 자체 기본값을 제공하면 접속 변수는 생략할 수 있다. `./install.sh`는 `ACDC_PYTHON`의 site-packages에서 선택된 ML 의존성을 **복사**하므로 원본 `acdc` 환경을 변경하지 않는다. 준비가 끝난 뒤 위의 입력 실행 명령을 사용한다. 다른 컴퓨터에서의 전체 실행은 아직 검증하지 않았다.
+
 ## 검증 상태와 한계
 
 와인(`02_put_the_wine_bottle_on_top_of_the_cabinet`)과 밀크(`07_pick_up_the_milk_and_place_it_in_the_basket`)의 원본 세 파일에서 Step 1~7을 완료했다. 각각 SAPIEN 물체 11개·7개, 배경 메시 9파트·7파트, 9시점 렌더와 물리 안착을 확인했다. 저장 장면을 다시 불러온 렌더의 RGB 평균 절대 오차는 두 예제 모두 0이었다. Python 소스의 OmniGibson/Isaac 실행 import는 0건이다.
