@@ -63,6 +63,7 @@ def _resolve_task_mesh(info: dict, source_output: Path, target_meshes: Path,
                   model if Path(model).suffix.lower() in {".obj", ".glb", ".npz"} else None]
     if model:
         candidates.extend([source_output / "sam3d_pool" / "_build" / f"{model}.npz",
+                           source_output / "step_3_output" / "scene_0" / "meshes" / f"{model}.obj",
                            source_output / "sapien" / "meshes" / f"{model}.obj"])
         if asset_dir:
             candidates.extend([asset_dir / f"{model}.obj", asset_dir / f"{model}.glb",
@@ -144,7 +145,8 @@ class TaskSceneGenerator:
         if n_scenes != 1:
             raise ValueError("SAPIEN task scene generation currently produces one scene")
         source_info_path = _source_scene_path(step_3_output_path)
-        source_output = source_info_path.parent.parent
+        from our_method_test import sapien_layout
+        source_output = sapien_layout.locate(source_info_path)[0]
         if task_feature_matching_path is None:
             raise ValueError("Task object JSON is required")
         task_path = Path(task_feature_matching_path).expanduser().resolve()

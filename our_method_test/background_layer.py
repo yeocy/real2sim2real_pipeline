@@ -41,7 +41,8 @@ def keep_names(save_dir):
     flt = json.load(open(os.path.join(save_dir, "step_1_5_output", "object_filter.json")))
     if "decisions" not in flt:
         # 미리 만든 풀 모드(existing_pool): 풀에 있는 물체 + 그 풀의 조각 그룹 멤버(Step 3 이 떨어뜨리는 조각들)
-        keep = list(flt.get("keep", []))
+        # erase: 에셋으로 만들지 않고 배경에서만 지우는 검출 (입력 사진에 찍힌 로봇)
+        keep = list(flt.get("keep", [])) + list(flt.get("erase", []))
         dg = os.path.join(flt.get("existing_pool", ""), "drop_groups.json")
         if os.path.exists(dg):
             keep += [m for g in json.load(open(dg)) for m in g["members"] if m not in keep]

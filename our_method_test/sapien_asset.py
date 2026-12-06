@@ -21,6 +21,10 @@ def convert_npz(npz_path, output_dir):
     uvs = data["uvs"]
     texture_source = Path(str(data["tex"])) if "tex" in data and str(data["tex"]) else None
     texture = output / f"{source.stem}_albedo.png"
+    # NPZ 에 적힌 절대 경로는 결과 폴더를 옮기면 끊긴다. 빌더는 텍스처를 NPZ 옆에도 둔다.
+    if not (texture_source and texture_source.is_file()):
+        beside = source.with_name(f"{source.stem}_albedo.png")
+        texture_source = beside if beside.is_file() else None
     if texture_source and texture_source.is_file():
         shutil.copy2(texture_source, texture)
     else:

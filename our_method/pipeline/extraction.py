@@ -27,6 +27,18 @@ FLOOR_CATEGORY = "floor"
 POLYGON_RELATIVE_INTERSECTION_THRESHOLD = 0.97
 POLYGON_RELATIVE_AREA_THRESHOLD = 0.9
 OBJ_MASK_INTERSECT_AREA_THRESHOLD = 0.8
+GROUP_MASK_AREA_FRACTION = 0.20   # 이보다 넓은 마스크는 물체가 아니라 작업 공간이다
+GROUP_MASK_MIN_CONTAINED = 3      # 더 작은 마스크를 이만큼 이상 품고
+GROUP_MASK_MAX_BOX_FILL = 0.6     # 자기 상자를 이 비율 미만으로만 채우면 여러 물체에 걸친 마스크다
+
+def merged_phrase(phrase_a, phrase_b, captions):
+    """True if the longer phrase joins the shorter one with a different caption (e.g. "cutting board block" vs "block")."""
+    short, long = sorted((phrase_a, phrase_b), key=len)
+    if short == long:
+        return False
+    rest = long.replace(short, " ")
+    return any(caption and caption != short and caption not in short and caption in rest for caption in captions)
+
 
 class RealWorldExtractor:
     """
@@ -451,7 +463,9 @@ class RealWorldExtractor:
                     idxs_to_remove.add(i)
 
                 # Check bi-directional phrase overlap -- i.e.: A and B both belong to roughly the same category
-                elif phrase_a in phrase_b or phrase_b in phrase_a:
+                # 검출기가 두 이름을 붙여 낸 구절("cutting board block")은 그 안의 한 이름("block")과 같은 종류로 보지 않는다.
+                # 같은 종류로 보면 블록이 놓인 도마가 "작은 block 여러 개를 덮은 큰 block" 으로 지워진다.
+                elif (phrase_a in phrase_b or phrase_b in phrase_a) and not merged_phrase(phrase_a, phrase_b, detected_objs):
                     lower_b_x, lower_b_y, upper_b_x, upper_b_y = box_b
                     polygon_b = create_polygon_from_vertices(
                         [(lower_b_x, lower_b_y), (upper_b_x, lower_b_y), (upper_b_x, upper_b_y),
@@ -502,6 +516,27 @@ class RealWorldExtractor:
         # Prune noise from masks
         for i, mask in enumerate(masks):
             masks[i] = morphology.remove_small_objects(mask, min_size=int(np.sqrt(W * H) / 10.0), connectivity=1)
+
+        # 여러 물체를 한꺼번에 덮은 마스크를 먼저 버린다. 아래의 "겹치면 작은 쪽 삭제" 규칙은 작은 마스크가 큰 물체의
+        # 일부라고 가정하는데, 큰 마스크가 받침면이나 물체 여러 개를 덮은 경우에는 진짜 물체들을 지우고 큰 것을 남긴다.
+        #   - 화면의 GROUP_MASK_AREA_FRACTION 이상을 덮는 마스크 (작업 공간/받침면)
+        #   - 더 작은 마스크를 GROUP_MASK_MIN_CONTAINED 개 이상 품으면서 (각각 작은 쪽의 80% 이상이 겹침) 듬성듬성한 마스크
+        mask_areas = [mask_area(mask) for mask in masks]
+        for i, mask_a in enumerate(masks):
+            if i in idxs_to_remove or mask_areas[i] == 0:
+                continue
+            contained = [j for j, mask_b in enumerate(masks)
+                         if j != i and j not in idxs_to_remove and 0 < mask_areas[j] < mask_areas[i]
+                         and mask_intersection_area(mask_a, mask_b) > OBJ_MASK_INTERSECT_AREA_THRESHOLD * mask_areas[j]]
+            # 바구니나 수저통처럼 물체를 담은 용기는 속이 찬 마스크다. 여러 물체에 걸친 마스크는 듬성듬성하다.
+            ys, xs = np.nonzero(mask_a)
+            box_fill = mask_areas[i] / max((np.ptp(xs) + 1) * (np.ptp(ys) + 1), 1)
+            scattered = len(contained) >= GROUP_MASK_MIN_CONTAINED and box_fill < GROUP_MASK_MAX_BOX_FILL
+            if mask_areas[i] >= GROUP_MASK_AREA_FRACTION * W * H or scattered:
+                idxs_to_remove.add(i)
+                if self.verbose:
+                    print(f"remove group mask {i} {phrases[i]}: {100 * mask_areas[i] / (W * H):.0f}% of image, "
+                          f"contains {len(contained)} smaller masks")
 
         # Remove a given mask if it has sufficient overlap with a larger mask (avoid having masks for a proportion of a whole object)
         for i, mask_a in enumerate(masks):
@@ -652,6 +687,21 @@ class RealWorldExtractor:
                 return False, None
             # Sanitize raw gpt output by stripping leading/trailing whitespaces and potential extra quotes
             clean_caption = gpt_text_response.strip().strip('"').strip().strip('"').lower()
+            # 위 질문은 처음 만든 이름 목록 안에서만 고른다. 목록에 맞는 이름이 없으면 몇 번을 물어도 같은 틀린 답이 나온다.
+            # 목록 없이 5번 묻고, 4번 이상 같은 답이 나오면 그 이름으로 바꾼다 (SAPIEN_NAME_VOTE=0 이면 하지 않는다).
+            if os.environ.get("SAPIEN_NAME_VOTE", "1") == "1":
+                try:
+                    from our_method_test.name_vote import vote_name
+                    voted, vote_counts = vote_name(
+                        np.asarray(rgb), np.asarray(mask).astype(bool), api_key=gpt_api_key,
+                        task=(camera_info or {}).get("task_description"), model=GPT.VERSIONS[gpt_version])
+                    print(f"[names] {names[i]}: list answer {clean_caption!r}, votes {vote_counts} -> "
+                          f"{voted if voted else 'keep'}")
+                    if voted and voted != clean_caption:
+                        clean_caption = voted
+                        detected_objs.setdefault(clean_caption, None)
+                except Exception as error:  # noqa: BLE001  이름 투표가 실패해도 Step 1 은 계속한다
+                    print(f"[names] vote skipped for {names[i]}: {error}")
             phrases_recaptioned[i] = clean_caption
 
             # Update bounding box image with new caption

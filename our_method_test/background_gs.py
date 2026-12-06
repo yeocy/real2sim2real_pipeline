@@ -229,7 +229,10 @@ def train(gs, views, K, W, H, iters, d_in):
         rgb, dep, alpha = gs.render(views[i]["c2w"], K, W, H)
         loss = (rgb - tgts[i]).abs().mean() + 0.1 * (1 - alpha).mean()
         if i == 0:
-            loss = loss + 0.2 * ((dep - d_in).abs() / d_in).mean()
+            # 실측 depth 의 빈 픽셀(0/NaN)은 뺀다. 0 으로 나누면 loss 가 NaN 이 되어 그 픽셀의 Gaussian 이 망가진다.
+            ok = torch.isfinite(d_in) & (d_in > 1e-3)
+            if ok.any():
+                loss = loss + 0.2 * ((dep[ok] - d_in[ok]).abs() / d_in[ok]).mean()
         opt.zero_grad()
         loss.backward()
         opt.step()

@@ -11,6 +11,8 @@ import yaml
 import numpy as np
 from PIL import Image
 
+import sapien_layout
+
 
 HERE = Path(__file__).resolve().parent
 
@@ -76,41 +78,44 @@ def main() -> None:
     need(gs / "background_gs.ply")
     need(gs / "views.json")
 
-    scene_dir = out / "sapien"
+    scene_dir = sapien_layout.scene_dir(out)
+    scene_json = sapien_layout.scene_info_path(out)
+    layers_dir, composite_dir = sapien_layout.layers_dir(out), sapien_layout.composite_dir(out)
     run("sapien_scene.py", "--input", input_dir, "--output", out, "--no-render")
-    need(scene_dir / "scene_info.json")
+    need(scene_json)
     run("background_mesh.py", "--gs_dir", gs,
-        "--scene_info", scene_dir / "scene_info.json")
+        "--scene_info", scene_json)
     stages.append("background_mesh")
     need(gs / "mesh" / "parts.npz")
 
     run("sapien_scene.py", "--input", input_dir, "--output", out,
-        "--layers-views", gs / "views.json", "--settle")
+        "--layers-views", gs / "views.json", "--resolve-collision")
     stages.append("sapien_scene_and_layers")
-    need(scene_dir / "scene.png")
-    scene_info = json.loads((scene_dir / "scene_info.json").read_text())
+    need(scene_dir / "scene_0_visualization.png")
+    need(sapien_layout.render_dir(out) / "twin.png")
+    scene_info = json.loads(scene_json.read_text())
     missing_meshes = [name for name, object_info in scene_info["objects"].items()
                       if object_info["geometry"]["kind"] != "sam3d_mesh"]
     if missing_meshes:
         raise RuntimeError(f"SAPIEN scene contains placeholder assets: {missing_meshes}")
     if scene_info["background_mesh_parts"] < 1:
         raise RuntimeError("SAPIEN scene has no background mesh")
-    if not scene_info["physics_settled"]:
-        raise RuntimeError("SAPIEN physics settle was not run")
+    if not scene_info["collision_resolved"]:
+        raise RuntimeError("Step 3 collision resolution was not run")
     views = json.loads((gs / "views.json").read_text())["views"]
     for view in views:
-        need(scene_dir / "layers" / f"{view['name']}.npz")
+        need(layers_dir / f"{view['name']}.npz")
 
     run("composite_layers.py", "--gs_dir", gs,
-        "--layers_dir", scene_dir / "layers", "--bg_mask", bg / "mask.png",
-        "--reference", input_dir / "camera_rgb.png")
+        "--layers_dir", layers_dir, "--out", composite_dir, "--bg_mask", bg / "mask.png",
+        "--reference", input_dir / "camera_rgb.png", "--scene_info", scene_json)
     stages.append("composite")
-    need(scene_dir / "composite" / "composite_input.png")
+    need(composite_dir / "composite_input.png")
 
-    run("load_sapien_scene.py", "--scene_info_path", scene_dir / "scene_info.json")
+    run("load_sapien_scene.py", "--scene_info_path", scene_json)
     reloaded = scene_dir / "scene_reloaded.png"
     need(reloaded)
-    original_pixels = np.asarray(Image.open(scene_dir / "scene.png").convert("RGB"), dtype=np.float32)
+    original_pixels = np.asarray(Image.open(scene_dir / "scene_0_visualization.png").convert("RGB"), dtype=np.float32)
     reloaded_pixels = np.asarray(Image.open(reloaded).convert("RGB"), dtype=np.float32)
     if original_pixels.shape != reloaded_pixels.shape:
         raise RuntimeError("Reloaded SAPIEN scene has a different image resolution")
@@ -119,17 +124,29 @@ def main() -> None:
         raise RuntimeError(f"Reloaded SAPIEN scene differs from generated scene: MAE={reload_mae}")
     stages.append("scene_reload")
 
+    # 비교 이미지 (기존 형식): 입력 / 물체 렌더 / 겹침 / GS 배경 합성
+    compare = out / "compare_clean.png"
+    reference = out / "inputs" / "camera_rgb.png"
+    if not reference.is_file():
+        reference = input_dir / "camera_rgb.png"
+    panels = [np.asarray(Image.open(path).convert("RGB").resize((600, 600)), dtype=np.float32)
+              for path in (reference, sapien_layout.render_dir(out) / "twin.png",
+                           composite_dir / "composite_input.png")]
+    Image.fromarray(np.hstack([panels[0], panels[1], (panels[0] + panels[1]) / 2, panels[2]])
+                    .round().astype(np.uint8)).save(compare)
+
     report = {"simulator": "SAPIEN", "input": str(input_dir), "output": str(out),
               "python": sys.executable, "models": models,
               "objects": list(scene_info["objects"]),
               "background_mesh_parts": scene_info["background_mesh_parts"],
-              "physics_settled": scene_info["physics_settled"],
+              "collision_resolved": scene_info["collision_resolved"],
               "scene_reload_mae": reload_mae,
               "views": [v["name"] for v in views], "stages_run": stages,
               "seconds": round(time.time() - started, 2),
-              "artifacts": {"scene": str(scene_dir / "scene_info.json"),
-                            "render": str(scene_dir / "scene.png"),
-                            "composite": str(scene_dir / "composite" / "composite_input.png"),
+              "artifacts": {"scene": str(scene_json),
+                            "render": str(sapien_layout.render_dir(out) / "twin.png"),
+                            "composite": str(composite_dir / "composite_input.png"),
+                            "compare": str(compare),
                             "background_gs": str(gs / "background_gs.ply"),
                             "background_mesh": str(gs / "mesh" / "parts.npz")}}
     (scene_dir / "pipeline_report.json").write_text(json.dumps(report, indent=2))

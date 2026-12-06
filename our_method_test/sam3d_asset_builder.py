@@ -118,6 +118,28 @@ def xy_diameter(pts):
     return float(d.max())
 
 
+# 실측 깊이는 물체 가장자리에서 점이 카메라 시선 방향으로 앞뒤로 번진다 (flying pixel). 가장 먼 두 점으로 재는
+# 지름은 이 번진 점에 끌려가 2~4배 커진다 (소스통 6 cm -> 25 cm). 지름은 시선 방향(바닥에 투영)으로 앞뒤
+# SIZE_VIEW_TRIM_PCT % 씩, 옆 방향으로 1 % 씩 잘라낸 점으로 잰다. SAPIEN_SIZE_TRIM=0 이면 예전 방식.
+SIZE_VIEW_TRIM_PCT = float(os.environ.get("SAPIEN_SIZE_TRIM_PCT", "10"))
+SIZE_TRIM = os.environ.get("SAPIEN_SIZE_TRIM", "1") == "1"
+
+
+def trim_view_smear(pts, info, pct=SIZE_VIEW_TRIM_PCT):
+    """시선 방향으로 앞뒤 pct %, 옆 방향으로 1 % 를 잘라낸 점. 지름 측정용."""
+    if len(pts) < 50:
+        return pts
+    forward = -Rotation.from_quat(info["camera"]["orientation"]).as_matrix()[:, 2][:2]
+    if np.linalg.norm(forward) < 1e-6:          # 바로 위에서 내려다보면 시선이 바닥과 수직이라 번짐이 높이로만 간다
+        return pts
+    along = forward / np.linalg.norm(forward)
+    side = np.array([-along[1], along[0]])
+    a, l = pts[:, :2] @ along, pts[:, :2] @ side
+    keep = ((a >= np.percentile(a, pct)) & (a <= np.percentile(a, 100 - pct))
+            & (l >= np.percentile(l, 1)) & (l <= np.percentile(l, 99)))
+    return pts[keep]
+
+
 def measure(depth, info, mask, support_z_override=None):
     """마스크 물체의 (height, diameter) [m]."""
     mask = cv2.resize(mask.astype(np.uint8), depth.shape[::-1], interpolation=cv2.INTER_NEAREST)
@@ -127,7 +149,8 @@ def measure(depth, info, mask, support_z_override=None):
     pts = drop_outliers(backproject(depth, info, inner))       # 마스크에 섞인 배경 깊이 픽셀 제거
     support_z = (float(support_z_override) if support_z_override is not None
                  else float(np.median(backproject(depth, info, ring)[:, 2])))
-    return float(np.percentile(pts[:, 2], 99.5) - support_z), xy_diameter(pts), support_z
+    diameter = xy_diameter(trim_view_smear(pts, info) if SIZE_TRIM else pts)
+    return float(np.percentile(pts[:, 2], 99.5) - support_z), diameter, support_z
 
 
 def register_mesh(V, F, depth, info, mask, s_init, n_samples=12000, yaw_steps=36):
@@ -390,6 +413,7 @@ def stage_sam3d(spec, assets, force=False, list_only=False):
         # mesh_from: 같은 물체(같은 그릇의 조각들)는 대표 하나만 SAM3D 로 만들고 나머지는 그 GLB 를 복사해 쓴다.
         # 크기/위치는 mesh, align 단계가 조각마다 자기 마스크로 맞춘다
         shared = {a["instance"]: a["mesh_from"] for a in assets if a.get("mesh_from")}
+        jobs = []
         for a, g in zip(assets, glbs):
             if (os.path.exists(g) and not force) or a["instance"] in shared:
                 continue
@@ -401,7 +425,23 @@ def stage_sam3d(spec, assets, force=False, list_only=False):
             if obj_in and os.path.exists(os.path.join(obj_in, f"{stem}.png")):
                 src, mask = os.path.join(obj_in, f"{stem}.png"), os.path.join(obj_in, f"{prompt}.npy")
                 print(f"[sam3d] {prompt}: occfill 로 채운 이미지 + 완성 윤곽 사용")
-            _run_sam3d([SAM3D_FROM_MASK, src, mask, spec["sam3d_dir"], prompt], cfg)
+            jobs.append([SAM3D_FROM_MASK, src, mask, spec["sam3d_dir"], prompt])
+        # 물체마다 원격 호출이 따로라 (호출마다 모델을 다시 올린다) 여기가 가장 오래 걸린다.
+        # 빈 원격 GPU 가 여럿이면 동시에 돌린다 (SAM3D_REMOTE_WORKERS, 기본 2). GPU 는 잠금 파일로 나눠 쓴다.
+        workers = min(int(os.environ.get("SAM3D_REMOTE_WORKERS", "2")), len(jobs))
+        if workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            had_lock_dir = "PRISM_GPU_LOCK_DIR" in os.environ
+            os.environ.setdefault("PRISM_GPU_LOCK_DIR", os.path.join(spec["sam3d_dir"], ".gpu_locks"))
+            try:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    list(pool.map(lambda cmd: _run_sam3d(cmd, cfg), jobs))
+            finally:
+                if not had_lock_dir:
+                    os.environ.pop("PRISM_GPU_LOCK_DIR", None)
+        else:
+            for cmd in jobs:
+                _run_sam3d(cmd, cfg)
         for inst, rep in shared.items():
             src_g = os.path.join(spec["sam3d_dir"], f"mesh_{stem}_{rep}.glb")
             dst_g = os.path.join(spec["sam3d_dir"], f"mesh_{stem}_{inst}.glb")
@@ -571,6 +611,22 @@ def stage_mesh(spec, a, texture=True):
     return row
 
 
+def _stage_mesh_one(job):
+    spec, asset, texture = job
+    return stage_mesh(spec, asset, texture=texture)
+
+
+def _stage_mesh_all(spec, assets, texture=True):
+    """물체별 메시/텍스처 굽기는 서로 독립이고 CPU 만 쓴다. 여러 프로세스로 나눠 돌린다 (SAM3D_MESH_WORKERS, 기본 4)."""
+    workers = min(int(os.environ.get("SAM3D_MESH_WORKERS", "4")), len(assets))
+    if workers <= 1:
+        return [stage_mesh(spec, a, texture=texture) for a in assets]
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+        return list(pool.map(_stage_mesh_one, [(spec, a, texture) for a in assets]))
+
+
 # ----------------------------------------------------------------------- align
 def _mesh_stage_scale(spec, a, V_npz):
     """mesh 단계가 SAM3D 원본에 곱한 축별 배율 (원본 GLB 크기 대비). 정렬의 비율 사전에 쓴다."""
@@ -579,6 +635,47 @@ def _mesh_stage_scale(spec, a, V_npz):
     m = trimesh.util.concatenate(list(sc.geometry.values())) if hasattr(sc, "geometry") else sc
     rot = Rotation.from_euler("x", 90, degrees=True).as_matrix().T
     return np.ptp(V_npz, axis=0) / np.ptp(np.asarray(m.vertices) @ rot, axis=0)
+
+
+# 작업 물체만 GPT 로 다듬는다. 끄려면 SAPIEN_GPT_REFINE=0. API 키는 이 저장소의 chatgpt_api_key (OPENAI_API_KEY).
+GPT_REFINE = os.environ.get("SAPIEN_GPT_REFINE", "1") == "1"
+GPT_REFINE_MODEL = os.environ.get("SAPIEN_GPT_REFINE_MODEL", "gpt-6-luna")
+
+
+def _gpt_task_objects(spec, assets, rgb, depth, info):
+    """{asset 번호: {"name", "task"}}. 씬마다 한 번 GPT 가 작업 물체를 고른다. 고른 결과는 sam3d_pool/gpt_refine/task_objects.json"""
+    task = info.get("task_description") or ""
+    if not task:
+        # spec 의 inputs 는 Step 3 용으로 다시 쓴 camera_info 라 task_description 이 없다. 씬 폴더의 원래 입력에서 읽는다
+        for p in (os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(spec["sam3d_dir"]))), "inputs", "camera_info.json"),
+                  os.path.join(os.path.dirname(spec["pool"]), "inputs", "camera_info.json")):
+            if os.path.exists(p):
+                task = json.load(open(p)).get("task_description") or ""
+                if task:
+                    break
+    if not task:
+        print("[align] GPT 다듬기: 작업 설명(task_description)을 찾지 못해 건너뜀")
+    if not GPT_REFINE or not task or not os.environ.get("OPENAI_API_KEY") or not assets:
+        return {}
+    from gpt_pose_refine import choose_task_objects
+    names, masks = [], []
+    for a in assets:
+        prompt, idx = a["instance"].rsplit("_", 1)
+        m = np.load(os.path.join(spec["sam3d_dir"], "sam3", spec["image_stem"], f"{prompt}.npy"))[int(idx)]
+        masks.append(cv2.resize(m.astype(np.uint8), depth.shape[::-1], interpolation=cv2.INTER_NEAREST).astype(bool))
+        names.append((a.get("detection") or prompt).replace("_", " "))
+    path = os.path.join(spec["pool"], "gpt_refine", "task_objects.json")
+    cached = json.load(open(path)) if os.path.exists(path) else None
+    if cached and cached.get("names") == names and cached.get("task") == task:
+        chosen = cached["chosen"]
+    else:
+        chosen, answers = choose_task_objects(np.ascontiguousarray(rgb), masks, names, task, os.environ["OPENAI_API_KEY"],
+                                              model=GPT_REFINE_MODEL)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        json.dump({"task": task, "names": names, "chosen": chosen, "chosen_names": [names[i] for i in chosen],
+                   "votes": answers}, open(path, "w"), indent=1)
+    print(f"[align] GPT 다듬기 대상 (작업 물체): {[names[i] for i in chosen]}")
+    return {i: {"name": names[i], "task": task} for i in chosen}
 
 
 def stage_align(spec, assets):
@@ -605,7 +702,8 @@ def stage_align(spec, assets):
         rgb_path = os.path.join(spec["sam3d_dir"], f"{spec['image_stem']}.png")
     rgb = cv2.resize(cv2.imread(rgb_path), depth.shape[::-1], interpolation=cv2.INTER_AREA)[:, :, ::-1]
     panels = []
-    for a in assets:
+    task_idx = _gpt_task_objects(spec, assets, rgb, depth, info)
+    for ai, a in enumerate(assets):
         prompt, idx = a["instance"].rsplit("_", 1)
         mask = np.load(os.path.join(spec["sam3d_dir"], "sam3", spec["image_stem"], f"{prompt}.npy"))[int(idx)]
         mask = cv2.resize(mask.astype(np.uint8), depth.shape[::-1], interpolation=cv2.INTER_NEAREST).astype(bool)
@@ -635,6 +733,17 @@ def stage_align(spec, assets):
             # 대신 기하평균 하나로 균일하게 맞춘다 (KIST: 집게 폭 10 cm, 컵/정수기 높이가 줄었다)
             k = np.full(3, float(np.exp(np.mean(np.log(k)))))
             reg["scale"] = k.tolist()
+        if ai in task_idx:
+            # 작업 물체: GPT 가 겹친 그림을 보고 회전(90 도 4개 중 고르기)과 위치·크기(반복)를 다듬는다 (gpt_pose_refine.py)
+            from gpt_pose_refine import refine_object_hybrid
+            out_png = os.path.join(spec["pool"], "gpt_refine", f"{a['model']}.png")
+            g = refine_object_hybrid(rd, float(reg["yaw"]), np.array(reg["t"], dtype=np.float64), task_idx[ai]["task"],
+                                     task_idx[ai]["name"], os.environ["OPENAI_API_KEY"], model=GPT_REFINE_MODEL, save=out_png, k0=k)
+            reg["gpt_refine"] = {k_: g[k_] for k_ in ("iou_before", "iou_after", "reverted", "rotation_pick_deg", "rotation_votes")}
+            reg["gpt_refine"].update(steps=len(g["steps"]), scale_before=k.tolist(), yaw_before=float(reg["yaw"]), image=out_png)
+            reg["yaw"], reg["t"] = float(g["yaw"]), list(g["t"])
+            k = np.asarray(g["scale"], dtype=np.float64)
+            reg["scale"] = k.tolist()
         cells = render_overlay(rd, reg["yaw"], np.array(reg["t"]), scale=k)
         before = render_overlay(rd, reg["yaw_only"]["yaw"], np.array(reg["yaw_only"]["t"]))
         # 배율을 굽는다 (바닥 z=0, xy 중심 기준이라 원점 규약이 그대로 유지된다)
@@ -663,6 +772,7 @@ def stage_align(spec, assets):
             "bottom_offset": reg["bottom_offset"], "native_log": native_log.tolist(),
             "symmetric": reg["symmetric"], "ambiguous": reg["ambiguous"], "yaw_only": reg["yaw_only"],
             "candidates": reg["candidates"], "scale_candidates": reg["scale_candidates"], "curve": reg["curve"],
+            "gpt_refine": reg.get("gpt_refine"),
             "pose_world": T_world.tolist(), "pose_cam": T_cam.tolist(),
             "pose_frame": "pose_cam = 입력 카메라(opengl) 기준 에셋 원점(AABB 중심) pose, 바닥은 받침면. "
                           "배율은 메시에 구워져 있다"}
@@ -824,7 +934,7 @@ def main():
         if args.sam3d_list:
             return
     if "mesh" in stages:
-        report = [stage_mesh(spec, a, texture=not args.no_texture) for a in assets]
+        report = _stage_mesh_all(spec, assets, texture=not args.no_texture)
         os.makedirs(spec["pool"], exist_ok=True)
         report_path = os.path.join(spec["pool"], "sam3d_assets.json")
         if args.only and os.path.exists(report_path):

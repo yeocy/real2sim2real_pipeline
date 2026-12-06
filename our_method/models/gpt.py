@@ -14,7 +14,10 @@ class GPT:
         "4v": "gpt-4-vision-preview",
         "4o": "gpt-4o",
         "4o-mini": "gpt-4o-mini",
+        "6-luna": "gpt-6-luna",
     }
+    # 이 모델들은 max_tokens 대신 max_completion_tokens 를 받고 temperature 는 기본값(1)만 허용한다.
+    COMPLETION_TOKEN_VERSIONS = {"6-luna"}
 
     def __init__(
             self,
@@ -48,13 +51,25 @@ class GPT:
             None or str: Raw outputted GPT response if valid, else None
         """
 
+        if self.version in self.COMPLETION_TOKEN_VERSIONS:
+            payload = dict(payload)
+            payload.pop("temperature", None)
+            # 추론 토큰이 출력 한도를 다 써서 빈 응답이 나오지 않도록 기본은 추론을 끈다 (기존 4o 와 같은 동작).
+            effort = os.environ.get("GPT_REASONING_EFFORT", "none")
+            payload["reasoning_effort"] = effort
+            if "max_tokens" in payload:
+                headroom = 0 if effort == "none" else 4000
+                payload["max_completion_tokens"] = payload.pop("max_tokens") + headroom
+
         attempts = 0
         while attempts < self.max_retries:
             try:
                 if verbose:
                     print(f"Querying GPT-{self.version} API...")
 
-                response = requests.post("https://api.openai.com/v1/chat/completions", headers=self.query_header, json=payload)
+                response = requests.post("https://api.openai.com/v1/chat/completions", headers=self.query_header, json=payload, timeout=300)
+                if not response.ok:
+                    print(f"GPT-{self.version} API error body: {response.text[:500]}")
                 response.raise_for_status()  # Raise an error for HTTP error responses
                 response_data = response.json()
 

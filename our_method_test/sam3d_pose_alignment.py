@@ -18,6 +18,8 @@ yaw 단서가 손잡이 하나뿐인 물체는 여기서 자주 틀린다 (artif
   pose_world: 입력 camera_info 의 월드 프레임
   pose_cam:   입력 카메라(opengl, -z 전방 +y 위) 기준. Step 3 은 T_og_cam @ pose_cam 으로 바로 놓는다.
 """
+import os
+
 import numpy as np
 import cv2
 from scipy.spatial.transform import Rotation
@@ -395,6 +397,45 @@ def refine_scale_depth(rd, yaw, t, native_log=None, w_aspect=W_ASPECT):
             "pc": list(pc), "render_cost": c, "terms": tm}
 
 
+# 깊이로 맞춘 크기는 실측 깊이의 번짐(flying pixel)에 끌려 커지고, 번짐을 잘라내면 가늘고 긴 물체(국자 손잡이)가
+# 같이 잘려 작아진다. 마지막으로 가로(x, y) 배율을 한 배수로 늘이고 줄여 실루엣 IoU 가 가장 큰 크기를 고른다.
+# 높이(z)는 받침면 위 최고점으로 잘 재지므로 그대로 둔다. SAPIEN_SIL_SCALE=0 이면 끈다.
+SIL_SCALE = os.environ.get("SAPIEN_SIL_SCALE", "1") == "1"
+SIL_FACTORS = np.exp(np.linspace(np.log(0.5), np.log(2.5), 15))
+SIL_MIN_GAIN = 0.02
+
+
+def refine_scale_silhouette(rd, b, log=print):
+    k0 = np.asarray(b["scale"], dtype=np.float64)
+    yaw, t0 = b["yaw"], np.asarray(b["t"], dtype=np.float64)
+
+    def iou_at(m, iters=1):
+        k = k0 * np.array([m, m, 1.0])
+        t = rd.center_xy(yaw, t0.copy(), iters=iters, scale=k)
+        cost, terms = rd.score(rd.render(yaw, t, scale=k))
+        return terms["iou"], k, t, cost, terms
+
+    base = iou_at(1.0, iters=3)
+    best, best_m = base, 1.0
+    for m in SIL_FACTORS:
+        r = iou_at(float(m))
+        if r[0] > best[0]:
+            best, best_m = r, float(m)
+    step = SIL_FACTORS[1] / SIL_FACTORS[0]
+    for m in (best_m / step ** 0.5, best_m * step ** 0.5):     # 가까운 사이값 한 번 더
+        r = iou_at(float(m))
+        if r[0] > best[0]:
+            best, best_m = r, float(m)
+    if best_m != 1.0:
+        best = iou_at(best_m, iters=3)
+    if best[0] < base[0] + SIL_MIN_GAIN:
+        log(f"    silhouette scale: keep (IoU {base[0]:.3f}, best x{best_m:.2f} {best[0]:.3f})")
+        return b
+    log(f"    silhouette scale: xy x{best_m:.2f}  IoU {base[0]:.3f} -> {best[0]:.3f}")
+    return {**b, "scale": best[1].tolist(), "t": best[2].tolist(), "cost": best[3], "terms": best[4],
+            "silhouette_factor": best_m, "iou_before_silhouette": base[0]}
+
+
 def align_pose_scale(V, F, uvs, tex, depth, info, rgb, mask, native_log=None, n_scale_cands=2, log=print,
                      yaw_window=None, pc_clip_rel=None, support_z_override=None):
     """yaw 를 먼저 찾고(align_yaw: 렌더 비교), 상위 후보에서 yaw + 축별 배율 + 위치를 depth 점군 3D 정합으로 맞춘다.
@@ -435,6 +476,8 @@ def align_pose_scale(V, F, uvs, tex, depth, info, rgb, mask, native_log=None, n_
         f"(pc obs->mesh {b['pc'][0]:.3f}, mesh->obs {b['pc'][1]:.3f}; IoU {b['terms']['iou']:.3f})"
         + ("  others " + ", ".join(f"{np.degrees(d['yaw']):+.0f}°:{d['cost']:.3f}" for d in sc[1:])
            if len(sc) > 1 else ""))
+    if SIL_SCALE:
+        b = refine_scale_silhouette(rd, b, log=log)
     reg.update({"yaw": b["yaw"], "t": b["t"], "scale": b["scale"], "cost": b["cost"], "terms": b["terms"],
                 "pc": b["pc"], "bottom_offset": b["t"][2] - reg["support_z"],
                 "yaw_only": {"yaw": reg["yaw"], "t": reg["t"], "cost": reg["cost"], "terms": reg["terms"]},

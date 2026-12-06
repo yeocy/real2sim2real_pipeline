@@ -40,7 +40,8 @@ class TaskObjectRetrieval:
             detected = json.loads(Path(step1["detected_categories"]).read_text())
             detected_labels = dict(zip(detected.get("names", []),
                                        detected.get("phrases_recaptioned", detected.get("names", []))))
-        scene_output = scene_path.parent.parent
+        from our_method_test import sapien_layout
+        scene_output = sapien_layout.locate(scene_path)[0]
         generated_dir = Path(asset_dir).expanduser().resolve() if asset_dir else None
         base = Path(save_dir).expanduser().resolve() if save_dir else source.parent.parent
         output = base / "task_object_retrieval"
@@ -70,6 +71,7 @@ class TaskObjectRetrieval:
                 model = info.get("model")
                 if model:
                     candidates += [scene_output / "sam3d_pool" / "_build" / f"{model}.npz",
+                                   scene_output / "step_3_output" / "scene_0" / "meshes" / f"{model}.obj",
                                    scene_output / "sapien" / "meshes" / f"{model}.obj"]
                     if generated_dir:
                         candidates += [generated_dir / f"{model}{suffix}"

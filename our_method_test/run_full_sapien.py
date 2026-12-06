@@ -18,7 +18,8 @@ def main(argv=None):
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--run-task", action="store_true")
-    parser.add_argument("--gpt-version", default="4o")
+    parser.add_argument("--no-depth-fill", action="store_true", help="Use the sensor depth as is (keep holes)")
+    parser.add_argument("--gpt-version", default=os.environ.get("GPT_VERSION", "4o"))
     args = parser.parse_args(argv)
     source, output = args.input.resolve(), args.output.resolve()
     required = ("camera_info.json", "camera_depth.npy", "camera_rgb.png")
@@ -32,8 +33,24 @@ def main(argv=None):
     inputs = output / "inputs"
     inputs.mkdir(exist_ok=True)
     for name in required:
+        # 채운 깊이로 갈아끼운 뒤에는 (camera_depth_raw.npy 가 있으면) 원본 깊이를 다시 덮어쓰지 않는다
+        if name == "camera_depth.npy" and (inputs / "camera_depth_raw.npy").is_file():
+            continue
         shutil.copy2(source / name, inputs / name)
+    # 로봇 마스크 계산에 쓰는 관절값 (있을 때만)
+    if (source / "robot_pose.json").is_file():
+        shutil.copy2(source / "robot_pose.json", inputs / "robot_pose.json")
+    # 렌즈 왜곡을 먼저 편다 (왜곡 계수가 있는 실측 입력만). 이후 단계는 전부 편 사진과 깊이를 쓴다.
+    from undistort_input import undistort_inputs
+    undistorted = undistort_inputs(inputs)
+    if undistorted["applied"]:
+        print(f"[SAPIEN] undistort: max shift {undistorted['max_shift_px']:.1f}px, mean {undistorted['mean_shift_px']:.1f}px", flush=True)
     camera_info = json.loads((inputs / "camera_info.json").read_text())
+    # 실측 깊이의 빈 곳을 OMNI-DC 로 채워 갈아끼운다. 이후 단계(물체 크기 측정, 배경)는 전부 채운 깊이를 쓴다.
+    if not args.no_depth_fill:
+        from depth_fill import fill_depth
+        fill = fill_depth(inputs)
+        print(f"[SAPIEN] depth fill: {fill.get('method')} (holes {fill.get('hole_fraction', 0) * 100:.1f}%)", flush=True)
     goal = camera_info.get("task_description") or source.name.replace("_", " ")
     step1 = output / "step_1_output" / "step_1_output_info.json"
     if not step1.is_file():
@@ -61,7 +78,7 @@ def main(argv=None):
     print(f"[SAPIEN] Step 2: {step2}", flush=True)
 
     step3_index = output / "step_3_output" / "step_3_output_info.json"
-    step3_report = output / "step_3_output" / "scene_0" / "sapien" / "pipeline_report.json"
+    step3_report = output / "step_3_output" / "scene_0" / "pipeline_report.json"
     if step3_index.is_file() and step3_report.is_file():
         step3 = step3_index
     else:

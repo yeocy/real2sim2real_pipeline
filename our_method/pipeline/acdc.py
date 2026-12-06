@@ -121,14 +121,16 @@ class ACDC:
         if step_1_output_path is not None and run_step_3 and not run_step_1:
             step1 = Path(step_1_output_path).expanduser().resolve()
             output = Path(save_dir).expanduser().resolve() if save_dir else step1.parents[1] / "sapien_acdc"
-            adapted_input = output / "sapien_input"
+            from our_method_test import sapien_layout
+            adapted_input = sapien_layout.sapien_input_dir(output)
+            adapted_input.parent.mkdir(parents=True, exist_ok=True)
             scripts = Path(__file__).resolve().parents[2] / "our_method_test"
             subprocess.run([_sapien_python(), str(scripts / "step1_to_sapien_input.py"),
                             "--step1", str(step1), "--input", str(adapted_input),
                             "--output", str(output)], check=True)
             subprocess.run([_sapien_python(), str(scripts / "run_sapien_pipeline.py"),
                             "--input", str(adapted_input), "--output", str(output)], check=True)
-            return output / "sapien" / "pipeline_report.json"
+            return sapien_layout.scene_dir(output) / "pipeline_report.json"
 
         # Single RGB image: run segmentation/depth once, then generate new
         # SAPIEN assets directly from the Step 1 masks. The cousin catalog is
@@ -162,7 +164,7 @@ class ACDC:
             success, step3 = generator(step_1_output_path=step1, **generation)
             if not success:
                 raise RuntimeError("SAPIEN Step 3 generation failed")
-            return Path(step3).parent / "scene_0" / "sapien" / "pipeline_report.json"
+            return Path(step3).parent / "scene_0" / "pipeline_report.json"
 
         # Legacy image-only ML stages are imported only when selected. Scene
         # generation below still needs conversion to the SAPIEN representation.

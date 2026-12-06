@@ -17,6 +17,8 @@ import numpy as np
 
 _SCRIPTS = Path(__file__).resolve().parents[2] / "our_method_test"
 
+from our_method_test import sapien_layout  # noqa: E402
+
 
 class RealSceneGenerator:
     SAMPLING_METHODS = {"random", "ordered"}
@@ -54,10 +56,12 @@ class RealSceneGenerator:
         base = Path(save_dir).expanduser().resolve() if save_dir else (
             Path(step_2_output_path).expanduser().resolve().parent if step_2_output_path
             else step1.parent)
+        # 기존 출력 형식: sam3d/, sam3d_pool/, background/, scene_bg/ 등은 태스크 폴더(base) 바로 아래에,
+        # 씬 정보는 step_3_output/scene_0/scene_0_info.json 에 쓴다 (our_method_test/sapien_layout.py).
         output = base / "step_3_output"
-        scene_output = output / "scene_0"
-        input_dir = scene_output / "sapien_input"
-        scene_output.mkdir(parents=True, exist_ok=True)
+        scene_output = base
+        input_dir = sapien_layout.sapien_input_dir(base)
+        input_dir.parent.mkdir(parents=True, exist_ok=True)
         if discard_objs is None:
             discarded = ""
         elif isinstance(discard_objs, str):
@@ -76,7 +80,7 @@ class RealSceneGenerator:
             if self.verbose:
                 print("[SAPIEN Step 3]", " ".join(command), flush=True)
             subprocess.run(command, check=True)
-        scene_path = scene_output / "sapien" / "scene_info.json"
+        scene_path = sapien_layout.scene_info_path(base)
         scene_info = json.loads(scene_path.read_text())
         scene_info["scene_info_path"] = str(scene_path)
         scene_info["asset_source"] = "sam3d_from_step_1_masks"

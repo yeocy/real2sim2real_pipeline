@@ -60,6 +60,9 @@ def main():
     ap.add_argument("--bg_mask_dilate", type=int, default=25,
                     help="--bg_mask 를 이만큼 넓힌다 [px]. 트윈 물체의 자세/크기가 사진과 조금 달라서 지운 영역 "
                          "밖으로 삐져나오면 거기서 다시 잘린다")
+    ap.add_argument("--scene_info", default=None,
+                    help="씬 정보(scene_0_info.json). background_flattened 가 켜져 있으면 배경 깊이의 받침면도 "
+                         "시뮬레이터의 배경 메시와 같이 바닥(z = 0)으로 편다")
     args = ap.parse_args()
     out = args.out or os.path.join(os.path.dirname(os.path.abspath(args.layers_dir)), "composite")
     os.makedirs(out, exist_ok=True)
@@ -74,6 +77,17 @@ def main():
             k = np.ones((2 * args.bg_mask_dilate + 1,) * 2, np.uint8)
             inpainted = cv2.dilate(inpainted.astype(np.uint8), k) > 0
         print(f"[comp] 채운 배경 영역 {inpainted.mean() * 100:.1f}% 는 깊이 비교를 건너뛴다")
+    flatten = None
+    if args.scene_info and os.path.exists(args.scene_info):
+        info = json.load(open(args.scene_info))
+        if info.get("background_flattened"):
+            from scipy.spatial.transform import Rotation
+            FLATTEN_BAND_M, FLATTEN_FADE_M, FLATTEN_TARGET_Z = (info.get("background_flatten", {}).get(key, default) for key, default in (("band_m", 0.03), ("fade_m", 0.06), ("target_z", -0.002)))
+            cam_pos, cam_quat = info["cam_pose"]
+            # 입력 카메라(OpenCV 축) -> 씬 월드
+            flatten = (Rotation.from_quat(cam_quat).as_matrix() @ np.diag([1.0, -1.0, -1.0]), np.asarray(cam_pos, float))
+            us, vs = np.meshgrid(np.arange(W), np.arange(H))
+            rays = np.stack([(us - K[0, 2]) / K[0, 0], (vs - K[1, 2]) / K[1, 1], np.ones((H, W))], -1)
     rows = []
     for v in meta["views"]:
         p = os.path.join(args.layers_dir, f"{v['name']}.npz")
@@ -83,6 +97,17 @@ def main():
         with torch.no_grad():
             r, d, a = (to_np(x) for x in gs.render(np.array(v["T_in_view"]), K, W, H))
         bg = u8(r)
+        if flatten is not None:
+            # 배경 메시(sapien_scene.flatten_support)와 같은 규칙: 받침면 높이의 점을 이 시점의 광선을 따라 바닥으로 옮긴다
+            T = np.array(v["T_in_view"])
+            up = flatten[0][2] @ T[:3, :3]                           # 이 시점 카메라 축에서 본 월드 z 방향
+            cam_z = float(flatten[0][2] @ T[:3, 3] + flatten[1][2])    # 이 시점 카메라의 높이
+            height = cam_z + d * (rays @ up)
+            weight = np.clip((FLATTEN_FADE_M - np.abs(height)) / (FLATTEN_FADE_M - FLATTEN_BAND_M), 0.0, 1.0)
+            ok = (weight > 0) & (height - cam_z < -1e-3)
+            scale = np.ones_like(d)
+            scale[ok] = 1 + ((FLATTEN_TARGET_Z - cam_z) / (height[ok] - cam_z) - 1) * weight[ok]
+            d = d * scale
         d_bg = np.where(a > 0.5, d, np.inf)
         d_fg = L["depth"].astype(np.float64)
         if inpainted is not None and v["name"] == "input":
